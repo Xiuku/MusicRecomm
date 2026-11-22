@@ -269,16 +269,15 @@ class HierarchicalRecommenderService:
         scoring: Dict[str, Any],
     ) -> str:
         tier_label = {
-            "same_album": "第一階 · 同專輯曲目延續",
-            "same_artist": "第二階 · 同藝人歷年作品擴展",
-            "same_genre": f"第三階 · 同子曲風封閉護欄 ({seed.subgenre})",
+            "same_album": "同張專輯延續",
+            "same_artist": "同一藝人精選",
+            "same_genre": f"{seed.subgenre} 風格探索",
         }.get(tier, tier)
 
         mood_str = "、".join(scoring["shared_moods"] or (candidate.mood_tags or ["氛圍感"]))
         fallback_rationale = (
-            f"【{tier_label}】經群眾智慧驗證（信任積分 {scoring['crowd_trust_score']}、"
-            f"{candidate.crowd_upvotes} 次聽眾認證），具備 {int(scoring['acoustic_similarity'] * 100)}% "
-            f"聲學相似度（{int(candidate.bpm)} BPM，風格：{mood_str}）。"
+            f"【{tier_label}】與當前曲目具備高度聲學共鳴（{int(candidate.bpm)} BPM · {mood_str}），"
+            "為聽眾社群一致好評推薦的正版曲目。"
         )
 
         api_key, base_url, model = resolve_llm_client_config()

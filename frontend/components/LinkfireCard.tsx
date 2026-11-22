@@ -47,15 +47,17 @@ export interface LinkfireCardProps {
     spotify: boolean;
     google: boolean;
   };
+  currentVote?: "upvote" | "downvote" | null;
+  onCrowdVote?: (trackId: string, voteType: "upvote" | "downvote") => void;
   onVoteSubmitted?: () => void;
   onRequestConnectPlatform?: (platform: "spotify" | "google") => void;
 }
 
 const translateBadge = (badge?: string) => {
-  if (!badge) return "官方錄音室母帶";
-  if (badge === "Canonical Studio Master") return "官方標準母帶 (Canonical)";
-  if (badge === "Crowd Verified Variant") return "群眾驗證版本";
-  if (badge === "Low-Trust / Unverified Stream") return "低信任度 / 非官方音源";
+  if (!badge) return "官方正版音源";
+  if (badge === "Canonical Studio Master") return "官方正版母帶";
+  if (badge === "Crowd Verified Variant") return "社群精選版本";
+  if (badge === "Low-Trust / Unverified Stream") return "非官方音源";
   return badge;
 };
 
@@ -64,6 +66,8 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
   apiBaseUrl,
   jwtToken,
   connectedPlatforms,
+  currentVote = null,
+  onCrowdVote,
   onVoteSubmitted,
   onRequestConnectPlatform,
 }) => {
@@ -77,7 +81,8 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
 
   const handleOneClickAdd = async (platformKey: "spotify" | "google") => {
     if (!jwtToken) {
-      setPlaylistToast("請先初始化使用者連線狀態。");
+      onRequestConnectPlatform?.(platformKey);
+      setPlaylistToast("請先登入並綁定平台帳號。");
       return;
     }
 
@@ -87,9 +92,9 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
     if (!isBound) {
       onRequestConnectPlatform?.(platformKey);
       setPlaylistToast(
-        `請先點擊右上方「連結 ${
-          platformKey === "spotify" ? "Spotify" : "YouTube"
-        }」完成授權後，即可一鍵加入歌單。`
+        `請在彈出的帳號視窗中連結 ${
+          platformKey === "spotify" ? "Spotify" : "YouTube Music"
+        }，即可一鍵收藏至歌單。`
       );
       return;
     }
@@ -138,12 +143,14 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
     }
   };
 
-  const trustPct = Math.round((card.trust_metrics?.composite_trust_score ?? 0.95) * 100);
+  const isUpvoted = currentVote === "upvote";
+  const isDownvoted = currentVote === "downvote";
 
   return (
-    <div className="rounded-2xl border border-white/15 bg-gradient-to-b from-slate-900/95 to-slate-950 p-5 shadow-2xl">
-      <div className="flex flex-col sm:flex-row gap-4 items-center sm:items-start mb-4">
-        <div className="relative h-28 w-28 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-slate-800 shadow-lg">
+    <div className="w-full max-w-md mx-auto rounded-3xl border border-white/15 bg-slate-950/65 backdrop-blur-2xl p-6 shadow-[0_25px_70px_rgba(0,0,0,0.65)]">
+      {/* 置中大封面與歌曲資訊 (Linkfire 視覺風格) */}
+      <div className="flex flex-col items-center text-center mb-5">
+        <div className="relative h-48 w-48 sm:h-56 sm:w-56 overflow-hidden rounded-2xl border border-white/15 bg-slate-900 shadow-2xl mb-4">
           {card.cover_url ? (
             <img
               src={card.cover_url}
@@ -151,38 +158,62 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
               className="h-full w-full object-cover"
             />
           ) : (
-            <div className="flex h-full w-full items-center justify-center text-2xl">🎵</div>
+            <div className="flex h-full w-full items-center justify-center text-5xl">🎵</div>
           )}
-          <span className="absolute bottom-1.5 right-1.5 rounded bg-black/80 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-400">
-            {trustPct}% 信任度
+          <span className="absolute top-2.5 left-2.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 px-3 py-1 text-[11px] font-medium text-emerald-300">
+            ✓ {translateBadge(card.trust_metrics?.trust_badge || card.version_tag)}
           </span>
         </div>
 
-        <div className="flex-1 text-center sm:text-left">
-          <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 mb-1.5">
-            <span>✓ {translateBadge(card.trust_metrics?.trust_badge || card.version_tag)}</span>
-          </div>
-          <h2 className="text-xl font-bold text-white leading-tight">{card.title}</h2>
-          <p className="text-sm text-slate-300 font-medium">
-            {card.artist_name} · <span className="text-slate-400">{card.album_title}</span>
-          </p>
-          <div className="mt-2 flex flex-wrap items-center justify-center sm:justify-start gap-2 text-xs text-slate-400">
-            <span className="rounded-md bg-white/5 px-2 py-0.5 border border-white/10">
-              {card.subgenre || card.genre}
-            </span>
-            {card.isrc && (
-              <span className="rounded-md bg-white/5 px-2 py-0.5 font-mono text-[11px] border border-white/10">
-                ISRC: {card.isrc}
-              </span>
-            )}
-            <span className="rounded-md bg-white/5 px-2 py-0.5 border border-white/10">
-              信任積分：{Math.round(card.crowd_trust_score)}
-            </span>
-          </div>
+        <h1 className="text-2xl font-bold text-white tracking-tight leading-snug">
+          {card.title}
+        </h1>
+        <p className="text-sm text-slate-300 font-medium mt-1">
+          {card.artist_name} · <span className="text-slate-400">{card.album_title}</span>
+        </p>
+
+        {/* 曲風標籤與單邊互斥音質回饋按鈕 */}
+        <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+          <span className="rounded-full bg-white/10 px-3 py-1 text-xs text-slate-200 border border-white/10">
+            {card.subgenre || card.genre}
+          </span>
+          <span className="rounded-full bg-white/5 px-3 py-1 text-xs text-slate-400 border border-white/10">
+            {card.release_year}
+          </span>
+
+          {onCrowdVote && (
+            <div className="inline-flex items-center gap-1 rounded-full bg-black/40 p-1 border border-white/10">
+              <button
+                type="button"
+                disabled={isUpvoted}
+                onClick={() => onCrowdVote(card.track_id, "upvote")}
+                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${
+                  isUpvoted
+                    ? "bg-emerald-400 text-slate-950 font-bold cursor-default"
+                    : "text-slate-300 hover:text-emerald-300"
+                }`}
+              >
+                ▲ 好音質
+              </button>
+              <button
+                type="button"
+                disabled={isDownvoted}
+                onClick={() => onCrowdVote(card.track_id, "downvote")}
+                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${
+                  isDownvoted
+                    ? "bg-rose-500 text-white font-bold cursor-default"
+                    : "text-slate-400 hover:text-rose-300"
+                }`}
+              >
+                ▼ 回報音源
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
-      <div className="mb-4">
+      {/* 15 秒副歌試聽播放器 */}
+      <div className="mb-5">
         <AudioPreviewPlayer
           trackId={card.track_id}
           title={card.title}
@@ -194,74 +225,63 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
         />
       </div>
 
-      <div className="mb-4">
-        <div className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
-          一鍵加入您的「AI Recommendation」播放清單
+      {/* 一鍵加入歌單 */}
+      <div className="mb-5">
+        <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2 text-center">
+          一鍵收藏至個人串流歌單
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <div className="grid grid-cols-2 gap-2.5">
           <button
             type="button"
             onClick={() => handleOneClickAdd("spotify")}
             disabled={addingPlatform === "spotify"}
-            className="flex items-center justify-center gap-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 px-3.5 py-2.5 text-xs font-bold text-slate-950 transition shadow-lg shadow-emerald-500/20"
+            className="flex items-center justify-center gap-1.5 rounded-2xl bg-emerald-400 hover:bg-emerald-300 px-3 py-3 text-xs font-bold text-slate-950 transition transform active:scale-95 shadow-lg shadow-emerald-500/20"
           >
-            <span>+ 加入 Spotify 播放清單</span>
+            <span>+ 加入 Spotify</span>
           </button>
 
           <button
             type="button"
             onClick={() => handleOneClickAdd("google")}
             disabled={addingPlatform === "google"}
-            className="flex items-center justify-center gap-2 rounded-xl bg-rose-600 hover:bg-rose-500 px-3.5 py-2.5 text-xs font-bold text-white transition shadow-lg shadow-rose-600/20"
+            className="flex items-center justify-center gap-1.5 rounded-2xl bg-rose-600 hover:bg-rose-500 px-3 py-3 text-xs font-bold text-white transition transform active:scale-95 shadow-lg shadow-rose-600/20"
           >
-            <span>+ 加入 YouTube Music 清單</span>
+            <span>+ 加入 YouTube</span>
           </button>
         </div>
 
         {playlistToast && (
-          <div className="mt-2.5 rounded-lg border border-emerald-500/30 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-300">
+          <div className="mt-2.5 rounded-xl border border-emerald-500/30 bg-emerald-950/60 px-3 py-2 text-xs text-center text-emerald-300">
             {playlistToast}
           </div>
         )}
       </div>
 
+      {/* 各大串流平台收聽入口 */}
       <div>
-        <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
-          <span>跨平台串流傳送門 (Linkfire Hub)</span>
-          {card.odesli_page_url && (
-            <a
-              href={card.odesli_page_url}
-              target="_blank"
-              rel="noreferrer"
-              className="text-[11px] text-cyan-400 hover:underline font-normal normal-case"
-            >
-              Odesli 通用聚合連結 ↗
-            </a>
-          )}
+        <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2 text-center">
+          選擇串流平台開啟完整歌曲
         </div>
-
         <div className="space-y-2">
           {Object.values(card.platforms).map((pf) => (
-            <div
+            <a
               key={pf.platform}
-              className="flex items-center justify-between rounded-xl border border-white/10 bg-slate-900/60 px-3.5 py-2 hover:border-white/20 transition"
+              href={pf.url}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/5 hover:bg-white/10 px-4 py-3 transition group"
             >
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-3">
                 <span
-                  className="h-2.5 w-2.5 rounded-full"
+                  className="h-3 w-3 rounded-full shadow-sm"
                   style={{ backgroundColor: pf.badge_color }}
                 />
-                <span className="text-xs font-semibold text-slate-200">{pf.display_name}</span>
+                <span className="text-sm font-semibold text-slate-100">{pf.display_name}</span>
               </div>
-              <a
-                href={pf.url}
-                target="_blank"
-                rel="noreferrer"
-                className="rounded-lg bg-white/10 hover:bg-white/20 px-3 py-1 text-xs font-medium text-white transition"
-              >
-                前往收聽 ↗
-              </a>
-            </div>
+              <span className="rounded-xl bg-white/10 group-hover:bg-white/20 px-3 py-1 text-xs font-medium text-white transition">
+                前往播放 ↗
+              </span>
+            </a>
           ))}
         </div>
       </div>

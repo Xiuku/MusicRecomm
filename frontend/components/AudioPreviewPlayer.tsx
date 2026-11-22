@@ -16,7 +16,6 @@ export interface AudioPreviewPlayerProps {
 export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
   trackId,
   title,
-  artistName,
   previewStreamUrl,
   chorusStartSec,
   previewDurationSec = 15,
@@ -93,7 +92,7 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
   };
 
   return (
-    <div className="rounded-xl bg-slate-900/90 border border-white/10 p-3.5 shadow-inner">
+    <div className="rounded-2xl bg-black/35 backdrop-blur-md border border-white/10 p-4 shadow-inner">
       <audio
         ref={audioRef}
         src={previewStreamUrl}
@@ -102,13 +101,13 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
         onEnded={handleEnded}
       />
 
-      <div className="flex items-center justify-between gap-3 mb-2">
-        <div className="flex items-center gap-2.5">
+      <div className="flex items-center justify-between gap-3 mb-2.5">
+        <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={togglePlayback}
             aria-label={isPlaying ? `暫停 ${title} 15 秒副歌` : `播放 ${title} 15 秒副歌`}
-            className="h-10 w-10 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold flex items-center justify-center transition shadow-lg shadow-emerald-500/20"
+            className="h-11 w-11 rounded-full bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold flex items-center justify-center transition transform active:scale-95 shadow-lg shadow-emerald-500/25"
           >
             {isPlaying ? (
               <span className="text-sm tracking-tighter">❚❚</span>
@@ -119,34 +118,34 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
 
           <div>
             <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
-                15 秒副歌高潮試聽
+              <span className="text-xs font-semibold tracking-wide text-emerald-300">
+                15 秒精華副歌試聽
               </span>
-              <span className="text-[11px] px-1.5 py-0.5 rounded bg-white/5 text-slate-300 border border-white/10">
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-slate-200">
                 {Math.round(bpm)} BPM
               </span>
             </div>
-            <p className="text-xs text-slate-400 truncate max-w-[220px]">
-              副歌區間：{formatMMSS(chorusStartSec)} – {formatMMSS(chorusStartSec + previewDurationSec)}
+            <p className="text-xs text-slate-400 mt-0.5">
+              副歌段落 {formatMMSS(chorusStartSec)} – {formatMMSS(chorusStartSec + previewDurationSec)}
             </p>
           </div>
         </div>
 
         <div className="text-right">
           <span className="text-xs font-mono text-slate-200">
-            {elapsedSec.toFixed(1)}秒 / {previewDurationSec}.0秒
+            {elapsedSec.toFixed(1)}s / {previewDurationSec}.0s
           </span>
           {completedOnce && (
-            <div className="text-[10px] text-emerald-400 font-medium">
-              ✓ +1 群眾完播信任訊號
+            <div className="text-[10px] text-emerald-400 font-medium mt-0.5">
+              ✓ 已完播精華段落
             </div>
           )}
         </div>
       </div>
 
-      <div className="relative h-2 w-full rounded-full bg-slate-800 overflow-hidden">
+      <div className="relative h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
         <div
-          className="h-full bg-gradient-to-r from-emerald-400 via-teal-400 to-cyan-400 transition-all duration-150"
+          className="h-full bg-gradient-to-r from-emerald-400 via-teal-300 to-cyan-400 transition-all duration-150"
           style={{ width: `${progressPct}%` }}
         />
       </div>
