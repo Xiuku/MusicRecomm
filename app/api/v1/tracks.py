@@ -1,0 +1,121 @@
+import uuid
+from typing import Any, Dict, List
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.models.base import get_db
+from app.models.track import Track
+from app.services.aggregator import AggregatorService
+from app.services.disambiguation import DisambiguationService
+from app.services.preview_service import PreviewService
+
+router = APIRouter(prefix="/tracks", tags=["Linkfire Aggregation & 15s Chorus Preview"])
+
+
+@router.get("")
+async def list_catalog_tracks(
+    official_only: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """List catalog tracks (UUID PK) with artist, album, subgenre, chorus offset, and crowd trust scores."""
+    stmt = (
+        select(Track)
+        .options(selectinload(Track.artist), selectinload(Track.album))
+        .order_by(Track.crowd_trust_score.desc())
+    )
+    if official_only:
+        stmt = stmt.where(Track.is_official_release.is_(True))
+
+    result = await db.execute(stmt)
+    tracks = list(result.scalars().all())
+
+    items: List[Dict[str, Any]] = []
+    for t in tracks:
+        metrics = DisambiguationService.compute_disambiguation_metrics(t)
+        items.append(
+            {
+                "track_id": str(t.id),
+                "title": t.title,
+                "artist_id": str(t.artist_id),
+                "artist_name": t.artist.name if t.artist else "",
+                "album_id": str(t.album_id),
+                "album_title": t.album.title if t.album else "",
+                "genre": t.genre,
+                "subgenre": t.subgenre,
+                "track_number": t.track_number,
+                "version_tag": t.version_tag,
+                "is_official_release": t.is_official_release,
+                "duration_seconds": t.duration_seconds,
+                "chorus_start_sec": t.chorus_start_sec,
+                "bpm": t.bpm,
+                "mood_tags": t.mood_tags or [],
+                "cover_url": t.cover_url or (t.album.cover_url if t.album else None),
+                "spotify_id": t.spotify_id,
+                "youtube_video_id": t.youtube_video_id,
+                "crowd_trust_score": t.crowd_trust_score,
+                "trust_metrics": metrics,
+            }
+        )
+
+    return {"total": len(items), "tracks": items}
+
+
+@router.get("/{track_id}/links")
+@router.get("/{track_id}/linkfire", include_in_schema=False)
+async def get_track_links(
+    track_id: uuid.UUID,
+    live_odesli: bool = Query(default=False, description="Query live Odesli API if available"),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    Core Specification Endpoint: `GET /api/v1/tracks/{track_id}/links`
+    Calls Odesli API (`https://api.song.link/v1-alpha.1/links?url=...`) with Redis caching
+    to return streaming platform URLs (Spotify, Apple Music, YouTube Music) and 15s chorus metadata.
+    """
+    result = await db.execute(
+        select(Track)
+        .options(selectinload(Track.artist), selectinload(Track.album))
+        .where(Track.id == track_id)
+    )
+    track = result.scalar_one_or_none()
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+
+    card = await AggregatorService.resolve_linkfire_card(track, fetch_live_odesli=live_odesli)
+    card["trust_metrics"] = DisambiguationService.compute_disambiguation_metrics(track)
+    card["preview_metadata"] = PreviewService.get_preview_metadata(track)
+    return card
+
+
+@router.get("/{track_id}/preview")
+async def stream_15s_chorus_preview(
+    track_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """
+    Core Specification Endpoint: `GET /api/v1/tracks/{track_id}/preview`
+    - If Spotify `preview_url` exists, stream 15 seconds.
+    - If not, use `yt-dlp` to get audio stream and trim a 15-second high-energy chorus segment
+      using FFmpeg pipe output (`audio/mpeg`), with graceful WAV chorus synth fallback offline.
+    """
+    result = await db.execute(select(Track).where(Track.id == track_id))
+    track = result.scalar_one_or_none()
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+
+    audio_bytes, media_type = await PreviewService.fetch_or_synthesize_15s_chorus(
+        track=track,
+        duration_seconds=15,
+    )
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(len(audio_bytes)),
+        "Cache-Control": "public, max-age=3600",
+        "X-Chorus-Start-Sec": str(track.chorus_start_sec),
+        "X-Preview-Duration-Sec": "15",
+    }
+    return Response(content=audio_bytes, media_type=media_type, headers=headers)

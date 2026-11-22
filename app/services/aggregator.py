@@ -1,0 +1,182 @@
+import json
+import urllib.parse
+from typing import Any, Dict, Optional
+
+import httpx
+
+from app.core.config import settings
+from app.models.track import Track
+
+ODESLI_API_ENDPOINT = "https://api.song.link/v1-alpha.1/links"
+
+# In-memory fallback cache when local Redis daemon is not running
+_MEMORY_LINKS_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+class AggregatorService:
+    """
+    Odesli (Songlink) Multi-Streaming Platform Aggregation Service with Redis Caching.
+    Calls `https://api.song.link/v1-alpha.1/links?url=...` and caches resolved platform links
+    in Redis (with transparent in-memory fallback in local dev) for instant Linkfire card rendering.
+    """
+
+    @staticmethod
+    async def _get_cached_links(cache_key: str) -> Optional[Dict[str, Any]]:
+        try:
+            import redis.asyncio as aioredis  # type: ignore
+
+            client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            raw = await client.get(cache_key)
+            await client.aclose()
+            if raw:
+                return json.loads(raw)
+        except Exception:
+            pass
+        return _MEMORY_LINKS_CACHE.get(cache_key)
+
+    @staticmethod
+    async def _set_cached_links(cache_key: str, payload: Dict[str, Any], ttl_seconds: int = 86400) -> None:
+        _MEMORY_LINKS_CACHE[cache_key] = payload
+        try:
+            import redis.asyncio as aioredis  # type: ignore
+
+            client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            await client.set(cache_key, json.dumps(payload), ex=ttl_seconds)
+            await client.aclose()
+        except Exception:
+            pass
+
+    @classmethod
+    async def resolve_linkfire_card(
+        cls,
+        track: Track,
+        fetch_live_odesli: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Build a Linkfire-style multi-platform payload for a track (`GET /api/v1/tracks/{track_id}/links`).
+        Uses Redis cache -> Odesli API -> deterministic multi-platform deep links.
+        """
+        cache_key = f"odesli:links:{track.id}"
+        cached = await cls._get_cached_links(cache_key)
+        if cached and not fetch_live_odesli:
+            return cached
+
+        artist_name = track.artist.name if track.artist else "Unknown Artist"
+        album_title = track.album.title if track.album else "Single"
+        search_q = urllib.parse.quote_plus(f"{track.title} {artist_name}")
+
+        spotify_url = (
+            f"https://open.spotify.com/track/{track.spotify_id}"
+            if track.spotify_id
+            else f"https://open.spotify.com/search/{search_q}"
+        )
+        youtube_music_url = (
+            f"https://music.youtube.com/watch?v={track.youtube_video_id}"
+            if track.youtube_video_id
+            else f"https://music.youtube.com/search?q={search_q}"
+        )
+        youtube_url = (
+            f"https://www.youtube.com/watch?v={track.youtube_video_id}"
+            if track.youtube_video_id
+            else f"https://www.youtube.com/results?search_query={search_q}"
+        )
+        apple_music_url = (
+            f"https://music.apple.com/us/song/{track.apple_music_id}"
+            if track.apple_music_id
+            else f"https://music.apple.com/us/search?term={search_q}"
+        )
+
+        platforms: Dict[str, Dict[str, Any]] = {
+            "spotify": {
+                "platform": "spotify",
+                "display_name": "Spotify",
+                "url": spotify_url,
+                "native_uri": f"spotify:track:{track.spotify_id}" if track.spotify_id else None,
+                "supports_one_click_add": True,
+                "badge_color": "#1DB954",
+            },
+            "youtube_music": {
+                "platform": "youtube_music",
+                "display_name": "YouTube Music",
+                "url": youtube_music_url,
+                "video_id": track.youtube_video_id,
+                "supports_one_click_add": True,
+                "badge_color": "#FF0033",
+            },
+            "apple_music": {
+                "platform": "apple_music",
+                "display_name": "Apple Music",
+                "url": apple_music_url,
+                "supports_one_click_add": False,
+                "badge_color": "#FA243C",
+            },
+            "youtube": {
+                "platform": "youtube",
+                "display_name": "YouTube",
+                "url": youtube_url,
+                "supports_one_click_add": False,
+                "badge_color": "#FF0000",
+            },
+            "tidal": {
+                "platform": "tidal",
+                "display_name": "TIDAL",
+                "url": f"https://listen.tidal.com/search?q={search_q}",
+                "supports_one_click_add": False,
+                "badge_color": "#00FFFF",
+            },
+        }
+
+        odesli_page_url = f"https://song.link/s/{track.spotify_id}" if track.spotify_id else None
+
+        if fetch_live_odesli and track.spotify_id:
+            live_data = await cls._query_odesli(spotify_url)
+            if live_data:
+                odesli_page_url = live_data.get("pageUrl", odesli_page_url)
+                links_by_platform = live_data.get("linksByPlatform", {})
+                if "spotify" in links_by_platform:
+                    platforms["spotify"]["url"] = links_by_platform["spotify"].get("url", spotify_url)
+                if "youtubeMusic" in links_by_platform:
+                    platforms["youtube_music"]["url"] = links_by_platform["youtubeMusic"].get(
+                        "url", youtube_music_url
+                    )
+                if "appleMusic" in links_by_platform:
+                    platforms["apple_music"]["url"] = links_by_platform["appleMusic"].get(
+                        "url", apple_music_url
+                    )
+
+        payload = {
+            "track_id": str(track.id),
+            "title": track.title,
+            "artist_name": artist_name,
+            "album_title": album_title,
+            "genre": track.genre,
+            "subgenre": track.subgenre,
+            "release_year": track.album.release_year if track.album else 2024,
+            "duration_seconds": track.duration_seconds,
+            "chorus_start_sec": track.chorus_start_sec,
+            "preview_duration_sec": settings.PREVIEW_DURATION_SECONDS,
+            "preview_stream_url": f"{settings.API_V1_STR}/tracks/{track.id}/preview",
+            "cover_url": track.cover_url or (track.album.cover_url if track.album else None),
+            "version_tag": track.version_tag,
+            "crowd_trust_score": track.crowd_trust_score,
+            "crowd_upvotes": track.crowd_upvotes,
+            "isrc": track.isrc,
+            "odesli_page_url": odesli_page_url,
+            "platforms": platforms,
+        }
+        await cls._set_cached_links(cache_key, payload)
+        return payload
+
+    @staticmethod
+    async def _query_odesli(source_url: str) -> Dict[str, Any]:
+        params = {"url": source_url, "userCountry": "US"}
+        if settings.ODESLI_API_KEY:
+            params["key"] = settings.ODESLI_API_KEY
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                resp = await client.get(ODESLI_API_ENDPOINT, params=params)
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            pass
+        return {}
