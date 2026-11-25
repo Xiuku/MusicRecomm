@@ -8,8 +8,8 @@ class Settings(BaseSettings):
     API_V1_STR: str = "/api/v1"
     ENVIRONMENT: str = "development"
 
-    # Database & Redis
-    DATABASE_URL: str = "sqlite+aiosqlite:///./music_recom.db"
+    # Database & Redis (Defaults to PostgreSQL + asyncpg)
+    DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/music_recom"
     REDIS_URL: str = "redis://localhost:6379/0"
 
     # JWT & At-Rest OAuth Token Encryption

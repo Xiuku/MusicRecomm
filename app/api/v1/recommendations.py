@@ -9,10 +9,7 @@ from app.core.security import get_optional_user
 from app.models.base import get_db
 from app.models.history import UserHistory
 from app.models.user import User
-from app.services.recommender import (
-    HierarchicalRecommenderService,
-    get_hierarchical_recommendations,
-)
+from app.services.recommender import HierarchicalRecommenderService
 
 router = APIRouter(prefix="/recommendations", tags=["Hierarchical Progressive Recommendations"])
 
@@ -50,14 +47,9 @@ async def get_progressive_recommendations(
             requested_tier=tier,
             limit_per_tier=limit_per_tier,
         )
-        # Also include flat specification list from get_hierarchical_recommendations
-        flat_tracks = await get_hierarchical_recommendations(
-            user_id=current_user.id if current_user else None,
-            current_track_id=seed_track_id,
-            limit=limit_per_tier * 3,
-            db=db,
-        )
-        data["hierarchical_track_ids"] = [str(t.id) for t in flat_tracks]
+        data["hierarchical_track_ids"] = [
+            item["track_id"] for item in data.get("progressive_queue", [])
+        ]
         return data
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

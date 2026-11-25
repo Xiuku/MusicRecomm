@@ -65,7 +65,6 @@ async def list_catalog_tracks(
 
 
 @router.get("/{track_id}/links")
-@router.get("/{track_id}/linkfire", include_in_schema=False)
 async def get_track_links(
     track_id: uuid.UUID,
     live_odesli: bool = Query(default=False, description="Query live Odesli API if available"),

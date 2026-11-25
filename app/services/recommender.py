@@ -1,3 +1,4 @@
+import asyncio
 import math
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -41,7 +42,13 @@ def resolve_llm_client_config() -> Tuple[Optional[str], str, str]:
         or settings.OPENAI_API_KEY
         or ("ollama-local" if provider == "ollama" else "")
     )
-    if api_key and (api_key.startswith("sk-your-") or api_key.startswith("your-")):
+    if api_key and (
+        api_key.startswith("sk-your-")
+        or api_key.startswith("your-")
+        or (provider == "gemini" and api_key.startswith("AQ."))
+    ):
+        # Note: Google OpenAI-compatible endpoint requires an AIzaSy... Gemini API key;
+        # OAuth/session tokens starting with AQ. would fail 401 and add network timeout latency.
         api_key = ""
 
     base_url = settings.LLM_BASE_URL
@@ -367,7 +374,7 @@ class HierarchicalRecommenderService:
             ).scalars().all()
         )
 
-        # Tier 3: Same Subgenre + verify_genre_boundary Guardrail
+        # Tier 3: Same Subgenre + Concurrent verify_genre_boundary Guardrail
         raw_genre_tracks = list(
             (
                 await db.execute(
@@ -382,10 +389,15 @@ class HierarchicalRecommenderService:
                 )
             ).scalars().all()
         )
-        genre_tracks: List[Track] = []
-        for cand in raw_genre_tracks:
-            if await verify_genre_boundary(seed, cand):
-                genre_tracks.append(cand)
+        if raw_genre_tracks:
+            guardrail_checks = await asyncio.gather(
+                *(verify_genre_boundary(seed, cand) for cand in raw_genre_tracks)
+            )
+            genre_tracks: List[Track] = [
+                cand for cand, ok in zip(raw_genre_tracks, guardrail_checks) if ok
+            ]
+        else:
+            genre_tracks = []
 
         tier_buckets = {
             "same_album": album_tracks,
@@ -401,11 +413,25 @@ class HierarchicalRecommenderService:
                 structured_tiers[tier_key] = []
                 continue
 
-            scored_list: List[Dict[str, Any]] = []
-            for cand in tier_buckets[tier_key]:
-                scoring = cls.score_candidate(seed, cand, tier_key)
-                rationale = await cls.generate_llm_or_crowd_rationale(seed, cand, tier_key, scoring)
-                scored_list.append(
+            # Pre-score and slice top `limit_per_tier` BEFORE calling LLM rationale,
+            # and run rationale generation concurrently via asyncio.gather!
+            pre_scored: List[Tuple[Track, Dict[str, Any]]] = [
+                (cand, cls.score_candidate(seed, cand, tier_key))
+                for cand in tier_buckets[tier_key]
+            ]
+            pre_scored.sort(key=lambda pair: pair[1]["final_score"], reverse=True)
+            top_pairs = pre_scored[:limit_per_tier]
+
+            rationales = await asyncio.gather(
+                *(
+                    cls.generate_llm_or_crowd_rationale(seed, cand, tier_key, scoring)
+                    for cand, scoring in top_pairs
+                )
+            )
+
+            top_items: List[Dict[str, Any]] = []
+            for (cand, scoring), rationale in zip(top_pairs, rationales):
+                top_items.append(
                     {
                         "track_id": str(cand.id),
                         "title": cand.title,
@@ -428,8 +454,6 @@ class HierarchicalRecommenderService:
                     }
                 )
 
-            scored_list.sort(key=lambda x: x["scoring"]["final_score"], reverse=True)
-            top_items = scored_list[:limit_per_tier]
             structured_tiers[tier_key] = top_items
             progressive_flat_queue.extend(top_items)
 

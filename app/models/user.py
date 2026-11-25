@@ -8,7 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base
 
 if TYPE_CHECKING:
-    from app.models.history import UserHistory, UserPreference
+    from app.models.history import UserHistory
 
 
 class User(Base):
@@ -41,9 +41,6 @@ class User(Base):
     )
     history: Mapped[List["UserHistory"]] = relationship(
         "UserHistory", back_populates="user", cascade="all, delete-orphan"
-    )
-    preferences: Mapped[List["UserPreference"]] = relationship(
-        "UserPreference", back_populates="user", cascade="all, delete-orphan"
     )
 
 

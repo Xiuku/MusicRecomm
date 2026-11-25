@@ -26,7 +26,6 @@ class OneClickAddRequest(BaseModel):
 
 
 @router.post("/add")
-@router.post("/add-track", include_in_schema=False)
 async def one_click_add_to_playlist(
     payload: OneClickAddRequest,
     current_user: User = Depends(get_current_user),

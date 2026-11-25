@@ -147,7 +147,6 @@ async def get_me(
 
 
 @router.get("/{platform}/connect")
-@router.get("/oauth/{platform}/authorize", include_in_schema=False)
 async def connect_platform_oauth(
     platform: str,
     current_user: User = Depends(get_current_user),
@@ -166,7 +165,6 @@ async def connect_platform_oauth(
 
 
 @router.get("/{platform}/callback")
-@router.get("/oauth/{platform}/callback", include_in_schema=False)
 async def platform_oauth_callback(
     platform: str,
     code: str = Query(..., description="OAuth 2.0 authorization code"),
@@ -267,7 +265,6 @@ async def platform_oauth_callback(
 
 
 @router.delete("/{platform}/disconnect")
-@router.delete("/oauth/{platform}", include_in_schema=False)
 async def disconnect_platform(
     platform: str,
     current_user: User = Depends(get_current_user),

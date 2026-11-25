@@ -49,10 +49,10 @@ A production-ready full-stack **Music Recommendation & Multi-Streaming Platform 
 │   │   ├── config.py               # Pydantic Settings (OAuth keys, Redis, DB)
 │   │   └── security.py             # JWT & Fernet token encryption
 │   ├── models/
-│   │   ├── base.py                 # Async SQLAlchemy engine & session
+│   │   ├── base.py                 # PostgreSQL Async SQLAlchemy engine & session
 │   │   ├── user.py                 # User & UserPlatformAuth models
 │   │   ├── track.py                # Track, Artist, Album models
-│   │   └── history.py              # UserInteraction & UserPreference models
+│   │   └── history.py              # UserHistory model
 │   ├── services/
 │   │   ├── oauth_service.py        # Token exchange, silent refresh for Spotify/Google
 │   │   ├── disambiguation.py       # Crowd wisdom Wilson lower bound heuristic & ranking
@@ -97,7 +97,7 @@ pip install -r requirements.txt
 # Copy environment configuration
 cp .env.example .env
 
-# Run the FastAPI server (auto-creates SQLite DB & seeds multi-album catalog on startup)
+# Run the FastAPI server (auto-creates PostgreSQL database & seeds multi-album catalog on startup)
 uvicorn app.main:app --reload --port 8000
 ```
 

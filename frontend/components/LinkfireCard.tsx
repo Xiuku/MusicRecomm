@@ -92,8 +92,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
     if (!isBound) {
       onRequestConnectPlatform?.(platformKey);
       setPlaylistToast(
-        `請在彈出的帳號視窗中連結 ${
-          platformKey === "spotify" ? "Spotify" : "YouTube Music"
+        `請在彈出的帳號視窗中連結 ${platformKey === "spotify" ? "Spotify" : "YouTube Music"
         }，即可一鍵收藏至歌單。`
       );
       return;
@@ -187,25 +186,23 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
                 type="button"
                 disabled={isUpvoted}
                 onClick={() => onCrowdVote(card.track_id, "upvote")}
-                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${
-                  isUpvoted
+                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${isUpvoted
                     ? "bg-emerald-400 text-slate-950 font-bold cursor-default"
                     : "text-slate-300 hover:text-emerald-300"
-                }`}
+                  }`}
               >
-                ▲ 好音質
+                ▲ Like
               </button>
               <button
                 type="button"
                 disabled={isDownvoted}
                 onClick={() => onCrowdVote(card.track_id, "downvote")}
-                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${
-                  isDownvoted
+                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${isDownvoted
                     ? "bg-rose-500 text-white font-bold cursor-default"
                     : "text-slate-400 hover:text-rose-300"
-                }`}
+                  }`}
               >
-                ▼ 回報音源
+                ▼ Dislike
               </button>
             </div>
           )}

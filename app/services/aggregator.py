@@ -1,4 +1,5 @@
 import json
+import time
 import urllib.parse
 from typing import Any, Dict, Optional
 
@@ -9,42 +10,68 @@ from app.models.track import Track
 
 ODESLI_API_ENDPOINT = "https://api.song.link/v1-alpha.1/links"
 
-# In-memory fallback cache when local Redis daemon is not running
+# In-memory fallback cache + Redis availability circuit breaker to prevent 2-3s TCP connect hangs
+# on every card click when local Redis daemon is not running.
 _MEMORY_LINKS_CACHE: Dict[str, Dict[str, Any]] = {}
+_REDIS_BACKOFF_UNTIL: float = 0.0
 
 
 class AggregatorService:
     """
-    Odesli (Songlink) Multi-Streaming Platform Aggregation Service with Redis Caching.
-    Calls `https://api.song.link/v1-alpha.1/links?url=...` and caches resolved platform links
-    in Redis (with transparent in-memory fallback in local dev) for instant Linkfire card rendering.
+    Odesli (Songlink) Multi-Streaming Platform Aggregation Service with Fast Redis Caching
+    and zero-latency circuit-breaker fallback when Redis is offline.
     """
 
     @staticmethod
     async def _get_cached_links(cache_key: str) -> Optional[Dict[str, Any]]:
+        global _REDIS_BACKOFF_UNTIL
+        if cache_key in _MEMORY_LINKS_CACHE:
+            return _MEMORY_LINKS_CACHE[cache_key]
+
+        if time.monotonic() < _REDIS_BACKOFF_UNTIL:
+            return None
+
         try:
             import redis.asyncio as aioredis  # type: ignore
 
-            client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            client = aioredis.from_url(
+                settings.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=0.15,
+                socket_timeout=0.15,
+            )
             raw = await client.get(cache_key)
             await client.aclose()
             if raw:
-                return json.loads(raw)
+                parsed = json.loads(raw)
+                _MEMORY_LINKS_CACHE[cache_key] = parsed
+                return parsed
         except Exception:
-            pass
+            # Back off Redis connection attempts for 60s so card loads remain <5ms
+            _REDIS_BACKOFF_UNTIL = time.monotonic() + 60.0
         return _MEMORY_LINKS_CACHE.get(cache_key)
 
     @staticmethod
     async def _set_cached_links(cache_key: str, payload: Dict[str, Any], ttl_seconds: int = 86400) -> None:
+        global _REDIS_BACKOFF_UNTIL
         _MEMORY_LINKS_CACHE[cache_key] = payload
+
+        if time.monotonic() < _REDIS_BACKOFF_UNTIL:
+            return
+
         try:
             import redis.asyncio as aioredis  # type: ignore
 
-            client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            client = aioredis.from_url(
+                settings.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=0.15,
+                socket_timeout=0.15,
+            )
             await client.set(cache_key, json.dumps(payload), ex=ttl_seconds)
             await client.aclose()
         except Exception:
-            pass
+            _REDIS_BACKOFF_UNTIL = time.monotonic() + 60.0
 
     @classmethod
     async def resolve_linkfire_card(
@@ -54,7 +81,7 @@ class AggregatorService:
     ) -> Dict[str, Any]:
         """
         Build a Linkfire-style multi-platform payload for a track (`GET /api/v1/tracks/{track_id}/links`).
-        Uses Redis cache -> Odesli API -> deterministic multi-platform deep links.
+        Uses L1 Memory / L2 Redis cache -> Odesli API -> deterministic multi-platform deep links.
         """
         cache_key = f"odesli:links:{track.id}"
         cached = await cls._get_cached_links(cache_key)

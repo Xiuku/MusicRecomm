@@ -1,7 +1,10 @@
+import logging
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict
 
+import asyncpg
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
@@ -10,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1 import auth, playlists, recommendations, search, tracks
 from app.core.config import settings
 from app.models.base import AsyncSessionLocal, Base, engine
-from app.models.history import UserHistory, UserPreference  # noqa: F401
+from app.models.history import UserHistory  # noqa: F401
 from app.models.track import Album, Artist, Track
 from app.models.user import User, UserPlatformAuth  # noqa: F401
 from app.services.disambiguation import DisambiguationService
@@ -575,8 +578,60 @@ async def seed_initial_catalog(db: AsyncSession) -> None:
     await db.commit()
 
 
+logger = logging.getLogger("uvicorn.error")
+
+
+async def ensure_postgresql_database_exists() -> None:
+    """
+    Automatically create the target PostgreSQL database (e.g. `music_recom`) if it does not exist yet.
+    """
+    parsed = urllib.parse.urlparse(
+        settings.DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://", 1)
+    )
+    target_db = (parsed.path or "/music_recom").lstrip("/") or "music_recom"
+    user = urllib.parse.unquote(parsed.username or "postgres")
+    password = urllib.parse.unquote(parsed.password or "")
+    host = parsed.hostname or "localhost"
+    port = parsed.port or 5432
+
+    try:
+        conn = await asyncpg.connect(
+            user=user,
+            password=password,
+            database=target_db,
+            host=host,
+            port=port,
+        )
+        await conn.close()
+    except asyncpg.InvalidCatalogNameError:
+        # Target database does not exist yet -> connect to default 'postgres' DB and create it
+        sys_conn = await asyncpg.connect(
+            user=user,
+            password=password,
+            database="postgres",
+            host=host,
+            port=port,
+        )
+        try:
+            await sys_conn.execute(f'CREATE DATABASE "{target_db}"')
+            logger.info(f"Automatically created PostgreSQL database '{target_db}'.")
+        finally:
+            await sys_conn.close()
+    except asyncpg.InvalidPasswordError as exc:
+        logger.error(
+            "\n======================================================================\n"
+            f"❌ PostgreSQL 密碼驗證失敗 (user='{user}', host='{host}:{port}')！\n"
+            "請打開專案根目錄的 .env 檔案，修改第 9 行 DATABASE_URL 中的密碼為您安裝 PostgreSQL 時設定的密碼：\n"
+            f'   DATABASE_URL="postgresql+asyncpg://{user}:您的PostgreSQL密碼@{host}:{port}/{target_db}"\n'
+            "（注意：若密碼含有 @ # % : / 等特殊字元，請將其 URL-encode，例如 @ 改寫為 %40）\n"
+            "======================================================================"
+        )
+        raise exc
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await ensure_postgresql_database_exists()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     async with AsyncSessionLocal() as session:
