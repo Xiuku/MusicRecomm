@@ -96,20 +96,33 @@ async def stream_15s_chorus_preview(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """
-    Core Specification Endpoint: `GET /api/v1/tracks/{track_id}/preview`
-    - If Spotify `preview_url` exists, stream 15 seconds.
-    - If not, use `yt-dlp` to get audio stream and trim a 15-second high-energy chorus segment
-      using FFmpeg pipe output (`audio/mpeg`), with graceful WAV chorus synth fallback offline.
+    Stream an authentic 15-second chorus preview (`audio/mp4` or `audio/mpeg`).
+    If no official preview stream is available, returns HTTP 404 with a clear Chinese error detail
+    so the frontend player displays a '無法試聽' popup/message instead of playing broken/synthetic audio.
     """
-    result = await db.execute(select(Track).where(Track.id == track_id))
+    result = await db.execute(
+        select(Track).options(selectinload(Track.artist)).where(Track.id == track_id)
+    )
     track = result.scalar_one_or_none()
     if not track:
-        raise HTTPException(status_code=404, detail="Track not found")
+        raise HTTPException(status_code=404, detail="找不到此曲目資料")
 
-    audio_bytes, media_type = await PreviewService.fetch_or_synthesize_15s_chorus(
-        track=track,
-        duration_seconds=15,
+    artist_name = track.artist.name if track.artist else ""
+    audio_bytes, media_type, new_preview_url, new_apple_id = (
+        await PreviewService.fetch_authentic_preview_stream(
+            track=track,
+            artist_name=artist_name,
+            duration_seconds=15,
+        )
     )
+
+    # Persist newly discovered official preview_url / apple_music_id so future plays are instant
+    if new_preview_url and not track.preview_url:
+        track.preview_url = new_preview_url
+        if new_apple_id and not track.apple_music_id:
+            track.apple_music_id = new_apple_id
+        await db.commit()
+
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(len(audio_bytes)),

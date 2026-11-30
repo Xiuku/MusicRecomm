@@ -1,26 +1,28 @@
-import io
-import math
+import asyncio
 import shutil
-import struct
 import subprocess
-import wave
 from typing import Any, Dict, Optional, Tuple
 
 import httpx
+from fastapi import HTTPException, status
 
 from app.core.config import settings
-from app.models.track import Track
+from app.models.track import Track, normalize_music_text
+
+ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
 
 
 class PreviewService:
     """
     15-Second Audio Chorus Preview Service (`GET /api/v1/tracks/{track_id}/preview`):
-      1. If Spotify `preview_url` exists, stream 15 seconds.
-      2. If not, use `yt-dlp` to extract the audio stream URL and trim a 15-second high-energy
-         chorus segment starting at `chorus_start_sec` using an FFmpeg pipe (`audio/mpeg`).
-      3. If running in an offline/sandboxed environment without external YouTube/FFmpeg access,
-         gracefully falls back to a deterministic BPM-locked polyphonic WAV chorus synthesizer
-         so the frontend player is always 100% playable.
+      1. If `track.preview_url` exists (e.g. Apple iTunes `.m4a` AAC or Spotify `.mp3` CDN),
+         fetches the authentic audio stream without corrupting the MP4/M4A container atoms!
+         (HTML5 AudioPreviewPlayer strictly bounds playback to 15.0 seconds at 30% volume.)
+      2. If `track.preview_url` is missing, attempts on-demand lookup via Apple iTunes JP API
+         to resolve and persist an official `preview_url` + `apple_music_id`.
+      3. If still unavailable and FFmpeg + `yt-dlp` are installed, trims a 15-second chorus clip (`audio/mpeg`).
+      4. If no authentic preview stream can be obtained, raises HTTP 404 (`無法取得此曲目的試聽音源`)
+         instead of playing synthetic sine-wave tones, so the frontend displays a clear notice!
     """
 
     @classmethod
@@ -34,9 +36,63 @@ class PreviewService:
             "chorus_end_sec": chorus_start + duration,
             "duration_seconds": duration,
             "bpm": track.bpm,
-            "source_engine": "spotify_preview" if track.preview_url else "ytdlp_ffmpeg_chorus",
+            "has_preview_url": bool(track.preview_url),
+            "source_engine": "official_cdn_preview" if track.preview_url else "on_demand_lookup",
             "stream_endpoint": f"{settings.API_V1_STR}/tracks/{track.id}/preview",
         }
+
+    @staticmethod
+    async def lookup_itunes_preview_url(title: str, artist_name: str) -> Tuple[Optional[str], Optional[str]]:
+        """On-demand lookup of `(preview_url, apple_music_id)` from Apple iTunes JP public API."""
+        query = f"{artist_name} {title}".strip()
+        if not query:
+            return None, None
+        try:
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+                resp = await client.get(
+                    ITUNES_SEARCH_URL,
+                    params={
+                        "term": query,
+                        "country": "JP",
+                        "media": "music",
+                        "entity": "song",
+                        "limit": 8,
+                    },
+                )
+                if resp.status_code != 200:
+                    return None, None
+                results = resp.json().get("results", [])
+                norm_target_title = normalize_music_text(title)
+                norm_target_artist = normalize_music_text(artist_name)
+
+                # Pass 1: exact/substring normalized title + artist match
+                for item in results:
+                    p_url = item.get("previewUrl")
+                    if not p_url:
+                        continue
+                    it_title = normalize_music_text(item.get("trackName") or "")
+                    it_artist = normalize_music_text(item.get("artistName") or "")
+                    if (norm_target_title and norm_target_title in it_title) or (
+                        it_title and it_title in norm_target_title
+                    ):
+                        if not norm_target_artist or (
+                            norm_target_artist in it_artist or it_artist in norm_target_artist
+                        ):
+                            aid = str(item["trackId"]) if item.get("trackId") else None
+                            return p_url, aid
+
+                # Pass 2: first result matching artist if title is romanized vs Japanese
+                for item in results:
+                    p_url = item.get("previewUrl")
+                    it_artist = normalize_music_text(item.get("artistName") or "")
+                    if p_url and norm_target_artist and (
+                        norm_target_artist in it_artist or it_artist in norm_target_artist
+                    ):
+                        aid = str(item["trackId"]) if item.get("trackId") else None
+                        return p_url, aid
+        except Exception:
+            pass
+        return None, None
 
     @staticmethod
     def resolve_ytdlp_audio_url(youtube_video_id: str) -> Optional[str]:
@@ -67,10 +123,7 @@ class PreviewService:
         chorus_start_sec: int = 45,
         duration_seconds: int = 15,
     ) -> Optional[bytes]:
-        """
-        Trim a 15-second high-energy chorus segment from `input_url` starting at `chorus_start_sec`
-        using an FFmpeg stdout pipe (`audio/mpeg`).
-        """
+        """Trim a 15-second chorus segment using FFmpeg stdout pipe (`audio/mpeg`)."""
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin or not input_url:
             return None
@@ -102,121 +155,76 @@ class PreviewService:
             return None
         return None
 
+    @staticmethod
+    def _detect_audio_media_type(url: str, upstream_content_type: Optional[str]) -> str:
+        ct = (upstream_content_type or "").split(";")[0].strip().lower()
+        if ct in ("audio/mp4", "audio/x-m4a", "audio/aac", "audio/mpeg", "audio/wav", "audio/ogg", "audio/webm"):
+            return "audio/mp4" if ct == "audio/x-m4a" else ct
+        url_lower = url.lower()
+        if ".m4a" in url_lower or ".mp4" in url_lower or ".aac" in url_lower:
+            return "audio/mp4"
+        return "audio/mpeg"
+
     @classmethod
-    async def fetch_or_synthesize_15s_chorus(
+    async def fetch_authentic_preview_stream(
         cls,
         track: Track,
+        artist_name: str = "",
         duration_seconds: int = 15,
-    ) -> Tuple[bytes, str]:
+    ) -> Tuple[bytes, str, Optional[str], Optional[str]]:
         """
-        1. If `track.preview_url` exists, stream/trim 15 seconds.
-        2. Otherwise, if `yt-dlp` + `ffmpeg` are available and network-reachable, extract and pipe 15s `audio/mpeg`.
-        3. Otherwise, return deterministic BPM-locked polyphonic 15s WAV chorus stream.
+        Returns `(audio_bytes, media_type, resolved_preview_url, resolved_apple_id)`.
+        Raises HTTPException(404) if no authentic preview audio is available for this track.
         """
-        if track.preview_url and track.preview_url.startswith("http"):
-            # Try FFmpeg 15s slice first, then direct HTTP range fetch
-            piped = cls.trim_15s_chorus_via_ffmpeg_pipe(
-                input_url=track.preview_url,
-                chorus_start_sec=0,
-                duration_seconds=duration_seconds,
+        preview_url = track.preview_url
+        resolved_new_preview: Optional[str] = None
+        resolved_apple_id: Optional[str] = None
+
+        if not preview_url and track.is_official_release:
+            resolved_new_preview, resolved_apple_id = await cls.lookup_itunes_preview_url(
+                title=track.title,
+                artist_name=artist_name,
+            )
+            if resolved_new_preview:
+                preview_url = resolved_new_preview
+
+        if preview_url and preview_url.startswith("http"):
+            # If FFmpeg is available, we can cleanly transcode/trim exact 15s;
+            # otherwise serve the intact M4A/MP3 container (NEVER slice raw M4A bytes in half!)
+            piped = await asyncio.to_thread(
+                cls.trim_15s_chorus_via_ffmpeg_pipe,
+                preview_url,
+                0,
+                duration_seconds,
             )
             if piped:
-                return piped, "audio/mpeg"
+                return piped, "audio/mpeg", resolved_new_preview, resolved_apple_id
+
             try:
-                async with httpx.AsyncClient(timeout=3.0) as client:
-                    resp = await client.get(track.preview_url)
-                    if resp.status_code == 200 and len(resp.content) > 1024:
-                        # Slice approximately 15s of MP3 payload
-                        half_len = max(1024, len(resp.content) // 2)
-                        return resp.content[:half_len], "audio/mpeg"
+                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                    resp = await client.get(preview_url)
+                    if resp.status_code == 200 and len(resp.content) > 2048:
+                        media_type = cls._detect_audio_media_type(
+                            preview_url, resp.headers.get("content-type")
+                        )
+                        return resp.content, media_type, resolved_new_preview, resolved_apple_id
             except Exception:
                 pass
 
-        # Attempt yt-dlp + FFmpeg pipe if FFmpeg is installed and YouTube ID looks live
+        # Fallback to yt-dlp + FFmpeg pipe ONLY if FFmpeg is installed and YouTube ID is valid
         if track.youtube_video_id and shutil.which("ffmpeg") and len(track.youtube_video_id) == 11:
-            stream_url = cls.resolve_ytdlp_audio_url(track.youtube_video_id)
+            stream_url = await asyncio.to_thread(cls.resolve_ytdlp_audio_url, track.youtube_video_id)
             if stream_url:
-                piped = cls.trim_15s_chorus_via_ffmpeg_pipe(
-                    input_url=stream_url,
-                    chorus_start_sec=track.chorus_start_sec or 45,
-                    duration_seconds=duration_seconds,
+                piped = await asyncio.to_thread(
+                    cls.trim_15s_chorus_via_ffmpeg_pipe,
+                    stream_url,
+                    track.chorus_start_sec or 45,
+                    duration_seconds,
                 )
                 if piped:
-                    return piped, "audio/mpeg"
+                    return piped, "audio/mpeg", resolved_new_preview, resolved_apple_id
 
-        wav_bytes = cls.synthesize_chorus_wav(
-            track_seed=track.id.int if hasattr(track.id, "int") else hash(str(track.id)),
-            bpm=track.bpm or 120.0,
-            energy=track.energy or 0.75,
-            valence=track.valence or 0.65,
-            duration_seconds=duration_seconds,
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="目前無法取得此曲目的官方試聽音源，請透過下方串流平台按鈕開啟完整歌曲收聽。",
         )
-        return wav_bytes, "audio/wav"
-
-    @staticmethod
-    def synthesize_chorus_wav(
-        track_seed: int,
-        bpm: float = 120.0,
-        energy: float = 0.75,
-        valence: float = 0.65,
-        duration_seconds: int = 15,
-        sample_rate: int = 22050,
-    ) -> bytes:
-        """Generate a 15-second polyphonic chorus chord progression WAV synced to the track's BPM."""
-        total_samples = int(sample_rate * duration_seconds)
-        beat_period = 60.0 / max(60.0, min(200.0, bpm))
-
-        root_frequencies = [220.0, 246.94, 261.63, 293.66, 329.63, 349.23, 392.00]
-        root = root_frequencies[abs(track_seed) % len(root_frequencies)]
-
-        if valence >= 0.55:
-            chords = [
-                (1.0, 1.25, 1.5),
-                (0.75, 0.9375, 1.125),
-                (0.833, 1.0, 1.25),
-                (0.667, 0.833, 1.0),
-            ]
-        else:
-            chords = [
-                (1.0, 1.2, 1.5),
-                (0.8, 1.0, 1.2),
-                (1.2, 1.5, 1.8),
-                (0.9, 1.125, 1.35),
-            ]
-
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(sample_rate)
-
-            frames = bytearray()
-            pack_short = struct.Struct("<h").pack
-            two_pi = 2.0 * math.pi
-            amp = 8500.0 * max(0.35, min(1.0, energy))
-
-            for i in range(total_samples):
-                t = i / sample_rate
-                beat_idx = int(t / (beat_period * 2.0))
-                c1, c2, c3 = chords[beat_idx % len(chords)]
-
-                fade = 1.0
-                if t < 0.35:
-                    fade = t / 0.35
-                elif t > duration_seconds - 0.6:
-                    fade = max(0.0, (duration_seconds - t) / 0.6)
-
-                beat_phase = (t % beat_period) / beat_period
-                pulse = 0.72 + 0.28 * math.exp(-3.5 * beat_phase)
-
-                sample_val = (
-                    0.45 * math.sin(two_pi * (root * c1) * t)
-                    + 0.32 * math.sin(two_pi * (root * c2) * t)
-                    + 0.23 * math.sin(two_pi * (root * c3) * t)
-                )
-                pcm = int(max(-32767, min(32767, amp * fade * pulse * sample_val)))
-                frames.extend(pack_short(pcm))
-
-            wav_file.writeframes(bytes(frames))
-
-        return buf.getvalue()

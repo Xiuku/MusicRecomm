@@ -188,7 +188,12 @@ class DisambiguationService:
                 .join(Artist, Track.artist_id == Artist.id)
                 .join(Album, Track.album_id == Album.id)
                 .options(selectinload(Track.artist), selectinload(Track.album))
-                .where(Track.youtube_video_id.is_not(None))
+                .where(
+                    or_(
+                        Track.youtube_video_id.is_not(None),
+                        Track.platform_links_cache.is_not(None),
+                    )
+                )
             )
             if search_term:
                 stmt = stmt.where(

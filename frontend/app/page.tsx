@@ -7,7 +7,6 @@ import PlatformConnectButton from "../components/PlatformConnectButton";
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_V1_URL || "http://localhost:8000/api/v1";
 
-const DEFAULT_SEED_UUID = "00000000-0000-0000-0000-000000000001";
 const DEMO_EMAIL = "demo@crowdsonic.ai";
 const ACCOUNTS_STORAGE_KEY = "crowdsonic_known_accounts_v1";
 
@@ -106,7 +105,7 @@ export default function CrowdSonicSingleScreenApp() {
   const [votingTrackId, setVotingTrackId] = useState<string | null>(null);
 
   // 2. Linkfire 卡片與 3. 抽屜推薦歌單狀態 (解耦獨立載入 + 前端記憶體快取，秒開卡片)
-  const [selectedTrackId, setSelectedTrackId] = useState<string>(DEFAULT_SEED_UUID);
+  const [selectedTrackId, setSelectedTrackId] = useState<string>("");
   const [linkfireCard, setLinkfireCard] = useState<LinkfireCardData | null>(null);
   const [cardLoading, setCardLoading] = useState(false);
   const [recLoading, setRecLoading] = useState(false);
@@ -120,7 +119,7 @@ export default function CrowdSonicSingleScreenApp() {
 
   // 前端卡片快取與最新請求追蹤 (避免重複請求與快速切換競態條件)
   const cardCacheRef = useRef<Record<string, LinkfireCardData>>({});
-  const latestTrackReqRef = useRef<string>(DEFAULT_SEED_UUID);
+  const latestTrackReqRef = useRef<string>("");
   const linkfireScrollRef = useRef<HTMLElement | null>(null);
   const [touchStartY, setTouchStartY] = useState<number | null>(null);
 
@@ -235,11 +234,15 @@ export default function CrowdSonicSingleScreenApp() {
       const resp = await fetch(`${API_BASE_URL}/search/disambiguate?${params.toString()}`);
       if (!resp.ok) return;
       const data = await resp.json();
-      setDisambiguatedList(data.all_ranked || []);
+      const ranked = data.all_ranked || [];
+      setDisambiguatedList(ranked);
+      if (!selectedTrackId && ranked.length > 0) {
+        setSelectedTrackId(ranked[0].track_id);
+      }
     } catch (err) {
       console.error("搜尋曲目失敗:", err);
     }
-  }, [searchQuery, includeUnverified]);
+  }, [searchQuery, includeUnverified, selectedTrackId]);
 
   // 關鍵效能修正：將「音樂 Card 載入」與「背景推薦清單計算」徹底解耦！
   // 音樂 Card 命中快取時 0ms 瞬開，未命中時僅需單一輕量 API (<30ms) 即可立刻渲染，絕不被推薦引擎或 LLM 拖慢！
@@ -306,6 +309,7 @@ export default function CrowdSonicSingleScreenApp() {
   }, [fetchDisambiguation]);
 
   useEffect(() => {
+    if (!selectedTrackId) return;
     fetchTrackCardAndRecommendations(selectedTrackId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTrackId]);

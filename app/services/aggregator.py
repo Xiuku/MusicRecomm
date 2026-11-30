@@ -92,25 +92,34 @@ class AggregatorService:
         album_title = track.album.title if track.album else "Single"
         search_q = urllib.parse.quote_plus(f"{track.title} {artist_name}")
 
+        cached_db_links = track.platform_links_cache or {}
+        publishers = track.platform_publishers or {}
+
         spotify_url = (
-            f"https://open.spotify.com/track/{track.spotify_id}"
-            if track.spotify_id
-            else f"https://open.spotify.com/search/{search_q}"
+            cached_db_links.get("spotify")
+            or (f"https://open.spotify.com/track/{track.spotify_id}" if track.spotify_id else None)
+            or f"https://open.spotify.com/search/{search_q}"
         )
         youtube_music_url = (
-            f"https://music.youtube.com/watch?v={track.youtube_video_id}"
-            if track.youtube_video_id
-            else f"https://music.youtube.com/search?q={search_q}"
+            cached_db_links.get("youtube_music")
+            or (f"https://music.youtube.com/watch?v={track.youtube_video_id}" if track.youtube_video_id else None)
+            or f"https://music.youtube.com/search?q={search_q}"
         )
         youtube_url = (
-            f"https://www.youtube.com/watch?v={track.youtube_video_id}"
-            if track.youtube_video_id
-            else f"https://www.youtube.com/results?search_query={search_q}"
+            cached_db_links.get("youtube")
+            or (f"https://www.youtube.com/watch?v={track.youtube_video_id}" if track.youtube_video_id else None)
+            or f"https://www.youtube.com/results?search_query={search_q}"
         )
         apple_music_url = (
-            f"https://music.apple.com/us/song/{track.apple_music_id}"
-            if track.apple_music_id
-            else f"https://music.apple.com/us/search?term={search_q}"
+            cached_db_links.get("apple_music")
+            or (f"https://music.apple.com/jp/song/{track.apple_music_id}" if track.apple_music_id else None)
+            or f"https://music.apple.com/jp/search?term={search_q}"
+        )
+        tidal_url = cached_db_links.get("tidal") or f"https://listen.tidal.com/search?q={search_q}"
+        deezer_url = cached_db_links.get("deezer") or f"https://www.deezer.com/search/{search_q}"
+        amazon_music_url = (
+            cached_db_links.get("amazon_music")
+            or f"https://music.amazon.co.jp/search/{search_q}"
         )
 
         platforms: Dict[str, Dict[str, Any]] = {
@@ -119,6 +128,7 @@ class AggregatorService:
                 "display_name": "Spotify",
                 "url": spotify_url,
                 "native_uri": f"spotify:track:{track.spotify_id}" if track.spotify_id else None,
+                "publisher": publishers.get("spotify"),
                 "supports_one_click_add": True,
                 "badge_color": "#1DB954",
             },
@@ -127,6 +137,7 @@ class AggregatorService:
                 "display_name": "YouTube Music",
                 "url": youtube_music_url,
                 "video_id": track.youtube_video_id,
+                "publisher": publishers.get("youtube"),
                 "supports_one_click_add": True,
                 "badge_color": "#FF0033",
             },
@@ -134,6 +145,7 @@ class AggregatorService:
                 "platform": "apple_music",
                 "display_name": "Apple Music",
                 "url": apple_music_url,
+                "publisher": publishers.get("apple_music"),
                 "supports_one_click_add": False,
                 "badge_color": "#FA243C",
             },
@@ -141,15 +153,33 @@ class AggregatorService:
                 "platform": "youtube",
                 "display_name": "YouTube",
                 "url": youtube_url,
+                "publisher": publishers.get("youtube"),
                 "supports_one_click_add": False,
                 "badge_color": "#FF0000",
             },
             "tidal": {
                 "platform": "tidal",
                 "display_name": "TIDAL",
-                "url": f"https://listen.tidal.com/search?q={search_q}",
+                "url": tidal_url,
+                "publisher": publishers.get("tidal"),
                 "supports_one_click_add": False,
                 "badge_color": "#00FFFF",
+            },
+            "deezer": {
+                "platform": "deezer",
+                "display_name": "Deezer",
+                "url": deezer_url,
+                "publisher": publishers.get("deezer"),
+                "supports_one_click_add": False,
+                "badge_color": "#A238FF",
+            },
+            "amazon_music": {
+                "platform": "amazon_music",
+                "display_name": "Amazon Music",
+                "url": amazon_music_url,
+                "publisher": publishers.get("amazon_music"),
+                "supports_one_click_add": False,
+                "badge_color": "#00A8E1",
             },
         }
 
@@ -178,7 +208,10 @@ class AggregatorService:
             "album_title": album_title,
             "genre": track.genre,
             "subgenre": track.subgenre,
-            "release_year": track.album.release_year if track.album else 2024,
+            "release_year": track.release_year or (track.album.release_year if track.album else 2024),
+            "track_number": track.track_number,
+            "musicbrainz_recording_id": track.musicbrainz_recording_id,
+            "platform_publishers": track.platform_publishers or {},
             "duration_seconds": track.duration_seconds,
             "chorus_start_sec": track.chorus_start_sec,
             "preview_duration_sec": settings.PREVIEW_DURATION_SECONDS,
