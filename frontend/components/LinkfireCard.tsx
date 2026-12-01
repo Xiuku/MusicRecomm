@@ -73,6 +73,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
 }) => {
   const [playlistToast, setPlaylistToast] = useState<string | null>(null);
   const [addingPlatform, setAddingPlatform] = useState<string | null>(null);
+  const [addingAlbumPlatform, setAddingAlbumPlatform] = useState<string | null>(null);
 
   const backendOrigin = apiBaseUrl.replace(/\/api\/v1$/, "");
   const fullPreviewUrl = card.preview_stream_url.startsWith("http")
@@ -123,6 +124,54 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
       setPlaylistToast(err.message || "加入播放清單時發生錯誤");
     } finally {
       setAddingPlatform(null);
+    }
+  };
+
+  const handleOneClickAddAlbum = async (platformKey: "spotify" | "google") => {
+    if (!jwtToken) {
+      onRequestConnectPlatform?.(platformKey);
+      setPlaylistToast("請先登入並綁定平台帳號。");
+      return;
+    }
+
+    const isBound =
+      platformKey === "spotify" ? connectedPlatforms.spotify : connectedPlatforms.google;
+
+    if (!isBound) {
+      onRequestConnectPlatform?.(platformKey);
+      setPlaylistToast(
+        `請在彈出的帳號視窗中連結 ${
+          platformKey === "spotify" ? "Spotify" : "YouTube Music"
+        }，即可一鍵收藏整張專輯至歌單。`
+      );
+      return;
+    }
+
+    setAddingAlbumPlatform(platformKey);
+    setPlaylistToast(null);
+    try {
+      const resp = await fetch(`${apiBaseUrl}/playlists/add-album`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${jwtToken}`,
+        },
+        body: JSON.stringify({
+          platform: platformKey,
+          track_id: card.track_id,
+          playlist_name: "AI Recommendation",
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.detail || "整張專輯加入播放清單失敗");
+      }
+      setPlaylistToast(data.message);
+      onVoteSubmitted?.();
+    } catch (err: any) {
+      setPlaylistToast(err.message || "整張專輯加入播放清單時發生錯誤");
+    } finally {
+      setAddingAlbumPlatform(null);
     }
   };
 
@@ -224,7 +273,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
         />
       </div>
 
-      {/* 一鍵加入歌單 */}
+      {/* 一鍵加入歌單（單首曲目 / 資料庫完整整張專輯） */}
       <div className="mb-5">
         <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2 text-center">
           一鍵收藏至個人串流歌單
@@ -233,19 +282,49 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
           <button
             type="button"
             onClick={() => handleOneClickAdd("spotify")}
-            disabled={addingPlatform === "spotify"}
-            className="flex items-center justify-center gap-1.5 rounded-2xl bg-emerald-400 hover:bg-emerald-300 px-3 py-3 text-xs font-bold text-slate-950 transition transform active:scale-95 shadow-lg shadow-emerald-500/20"
+            disabled={addingPlatform !== null || addingAlbumPlatform !== null}
+            className="flex items-center justify-center gap-1.5 rounded-2xl bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 px-3 py-3 text-xs font-bold text-slate-950 transition transform active:scale-95 shadow-lg shadow-emerald-500/20"
           >
-            <span>+ 加入 Spotify</span>
+            <span>{addingPlatform === "spotify" ? "加入中..." : "+ 加入 Spotify"}</span>
           </button>
 
           <button
             type="button"
             onClick={() => handleOneClickAdd("google")}
-            disabled={addingPlatform === "google"}
-            className="flex items-center justify-center gap-1.5 rounded-2xl bg-rose-600 hover:bg-rose-500 px-3 py-3 text-xs font-bold text-white transition transform active:scale-95 shadow-lg shadow-rose-600/20"
+            disabled={addingPlatform !== null || addingAlbumPlatform !== null}
+            className="flex items-center justify-center gap-1.5 rounded-2xl bg-rose-600 hover:bg-rose-500 disabled:opacity-60 px-3 py-3 text-xs font-bold text-white transition transform active:scale-95 shadow-lg shadow-rose-600/20"
           >
-            <span>+ 加入 YouTube</span>
+            <span>{addingPlatform === "google" ? "加入中..." : "+ 加入 YouTube"}</span>
+          </button>
+        </div>
+
+        <div className="mt-2 grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => handleOneClickAddAlbum("spotify")}
+            disabled={addingPlatform !== null || addingAlbumPlatform !== null}
+            title="由後端資料庫檢索本專輯全部曲目並一次加入歌單"
+            className="flex items-center justify-center rounded-2xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 px-2.5 py-2.5 text-[11px] font-bold text-emerald-300 transition transform active:scale-95"
+          >
+            <span>
+              {addingAlbumPlatform === "spotify"
+                ? "檢索全專輯加入中..."
+                : "+ 整張專輯加入 Spotify"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleOneClickAddAlbum("google")}
+            disabled={addingPlatform !== null || addingAlbumPlatform !== null}
+            title="由後端資料庫檢索本專輯全部曲目並一次加入歌單"
+            className="flex items-center justify-center rounded-2xl border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-60 px-2.5 py-2.5 text-[11px] font-bold text-rose-200 transition transform active:scale-95"
+          >
+            <span>
+              {addingAlbumPlatform === "google"
+                ? "檢索全專輯加入中..."
+                : "+ 整張專輯加入 YouTube"}
+            </span>
           </button>
         </div>
 

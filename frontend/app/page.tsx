@@ -63,11 +63,9 @@ const translateBadge = (badge?: string) => {
 };
 
 export default function CrowdSonicSingleScreenApp() {
-  // 單一畫面視圖切換：1. "search" (搜尋主畫面) | 2. "linkfire" (Linkfire 沉浸式卡片頁)
+  // 單一畫面視圖切換：1. "search" (搜尋主畫面) | 2. "linkfire" (Linkfire 沉浸式卡片頁 + 右側常駐推薦資訊欄)
   const [currentView, setCurrentView] = useState<"search" | "linkfire">("search");
-  // 抽屜式推薦歌單開關 (於 Linkfire 畫面下滑或點擊底部抽屜開啟)
-  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  // 左側個人音樂櫃 Sidebar 開關与狀態 (歷史閱覽 / 喜歡的音樂)
+  // 左側個人音樂櫃 Sidebar 開關與狀態 (歷史閱覽 / 喜歡的音樂)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [viewHistory, setViewHistory] = useState<LibraryTrackItem[]>([]);
   const [likedTracks, setLikedTracks] = useState<LibraryTrackItem[]>([]);
@@ -125,8 +123,7 @@ export default function CrowdSonicSingleScreenApp() {
   // 前端卡片快取與最新請求追蹤 (避免重複請求與快速切換競態條件)
   const cardCacheRef = useRef<Record<string, LinkfireCardData>>({});
   const latestTrackReqRef = useRef<string>("");
-  const linkfireScrollRef = useRef<HTMLElement | null>(null);
-  const [touchStartY, setTouchStartY] = useState<number | null>(null);
+  const linkfireScrollRef = useRef<HTMLDivElement | null>(null);
 
   // 判斷目前是否為「已登入正式會員帳號」（不包括體驗帳號）
   const isRealLoggedInMember = Boolean(currentUser && currentUser.email !== DEMO_EMAIL);
@@ -450,9 +447,9 @@ export default function CrowdSonicSingleScreenApp() {
     trackId: string,
     previewMeta?: DisambiguatedTrack | ProgressiveRecommendationItem | LibraryTrackItem
   ) => {
-    setIsDrawerOpen(false);
     setCurrentView("linkfire");
     setActiveTier("same_album");
+    linkfireScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
 
     recordTrackViewToLibrary(trackId, previewMeta);
 
@@ -588,30 +585,6 @@ export default function CrowdSonicSingleScreenApp() {
     }
   };
 
-  const handleLinkfireWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (currentView !== "linkfire") return;
-    const el = e.currentTarget;
-    const isNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
-    if (e.deltaY > 35 && isNearBottom && !isDrawerOpen) {
-      setIsDrawerOpen(true);
-    }
-  };
-
-  const handleTouchStart = (e: React.TouchEvent) => {
-    setTouchStartY(e.touches[0].clientY);
-  };
-
-  const handleTouchEnd = (e: React.TouchEvent) => {
-    if (touchStartY === null) return;
-    const deltaY = touchStartY - e.changedTouches[0].clientY;
-    if (deltaY > 55 && !isDrawerOpen) {
-      setIsDrawerOpen(true);
-    } else if (deltaY < -55 && isDrawerOpen) {
-      setIsDrawerOpen(false);
-    }
-    setTouchStartY(null);
-  };
-
   const currentTierItems = recommendations.tiers[activeTier] || [];
   const activeCoverUrl =
     linkfireCard?.cover_url ||
@@ -657,10 +630,7 @@ export default function CrowdSonicSingleScreenApp() {
           {currentView === "linkfire" ? (
             <button
               type="button"
-              onClick={() => {
-                setIsDrawerOpen(false);
-                setCurrentView("search");
-              }}
+              onClick={() => setCurrentView("search")}
               className="flex items-center gap-1.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 px-3.5 py-1.5 text-xs font-semibold text-slate-200 transition"
             >
               <span>返回搜尋</span>
@@ -680,10 +650,11 @@ export default function CrowdSonicSingleScreenApp() {
           className="flex items-center gap-2 rounded-full border border-white/15 bg-white/5 hover:bg-white/15 px-3.5 py-1.5 text-xs font-medium text-slate-100 transition"
         >
           <span
-            className={`h-2 w-2 rounded-full ${platformStatus.spotify.connected || platformStatus.google.connected
-              ? "bg-emerald-400"
-              : "bg-amber-400"
-              }`}
+            className={`h-2 w-2 rounded-full ${
+              platformStatus.spotify.connected || platformStatus.google.connected
+                ? "bg-emerald-400"
+                : "bg-amber-400"
+            }`}
           />
           <span>{currentUser ? currentUser.username : "帳號登入"}</span>
           <span className="text-[11px] text-emerald-300">· 平台綁定</span>
@@ -801,11 +772,10 @@ export default function CrowdSonicSingleScreenApp() {
                           disabled={votingTrackId === item.track_id}
                           onClick={() => handleCrowdVote(item.track_id, "upvote")}
                           title={isUpvoted ? "再次點擊可取消推薦" : "推薦此音源"}
-                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${
-                            isUpvoted
+                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isUpvoted
                               ? "bg-emerald-400 text-slate-950 border-emerald-300 hover:bg-emerald-300"
                               : "bg-white/5 hover:bg-emerald-500/20 text-slate-300 border-white/10"
-                          }`}
+                            }`}
                         >
                           ▲
                         </button>
@@ -814,11 +784,10 @@ export default function CrowdSonicSingleScreenApp() {
                           disabled={votingTrackId === item.track_id}
                           onClick={() => handleCrowdVote(item.track_id, "downvote")}
                           title={isDownvoted ? "再次點擊可取消不喜歡" : "回報非官方或錯誤音源"}
-                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${
-                            isDownvoted
+                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isDownvoted
                               ? "bg-rose-500 text-white border-rose-400 hover:bg-rose-400"
                               : "bg-white/5 hover:bg-rose-500/20 text-slate-400 border-white/10"
-                          }`}
+                            }`}
                         >
                           ▼
                         </button>
@@ -832,82 +801,49 @@ export default function CrowdSonicSingleScreenApp() {
         </main>
       )}
 
-      {/* 畫面 2：Linkfire 沉浸式卡片頁 */}
+      {/* 畫面 2：Linkfire 沉浸式卡片頁 + 右側保持敞開相似音樂推薦資訊欄 */}
       {currentView === "linkfire" && (
-        <main
-          ref={linkfireScrollRef}
-          onWheel={handleLinkfireWheel}
-          onTouchStart={handleTouchStart}
-          onTouchEnd={handleTouchEnd}
-          className="relative z-10 h-[calc(100vh-61px)] overflow-y-auto px-4 pt-6 pb-28 flex flex-col items-center"
-        >
-          {linkfireCard && !cardLoading ? (
-            <LinkfireCard
-              key={linkfireCard.track_id}
-              card={linkfireCard}
-              apiBaseUrl={API_BASE_URL}
-              jwtToken={jwtToken}
-              connectedPlatforms={{
-                spotify: platformStatus.spotify.connected,
-                google: platformStatus.google.connected,
-              }}
-              currentVote={userVotes[linkfireCard.track_id] || null}
-              onCrowdVote={handleCrowdVote}
-              onVoteSubmitted={() => {
-                fetchUserLibrary();
-              }}
-              onRequestConnectPlatform={() => setIsAuthModalOpen(true)}
-            />
-          ) : (
-            <div className="my-auto rounded-3xl border border-white/10 bg-slate-900/60 p-10 text-center text-sm text-slate-300">
-              正在載入所選音樂 Card...
-            </div>
-          )}
-
-          {/* <div className="mt-6 text-center">
-            <button
-              type="button"
-              onClick={() => setIsDrawerOpen(true)}
-              className="inline-flex flex-col items-center gap-1 rounded-2xl bg-white/10 hover:bg-white/15 backdrop-blur-md border border-white/15 px-6 py-2.5 text-xs font-semibold text-emerald-300 transition shadow-lg"
-            >
-              <span>↑ 下滑或點擊展開「相似音樂推薦」抽屜</span>
-              <span className="text-[11px] font-normal text-slate-300">
-                同張專輯 · 同一藝人 · {recommendations.seed_track?.subgenre || linkfireCard?.subgenre} 精選
-              </span>
-            </button>
-          </div> */}
-
-          {isDrawerOpen && (
-            <div
-              onClick={() => setIsDrawerOpen(false)}
-              className="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm transition-opacity"
-            />
-          )}
-
-          <section
-            className={`fixed inset-x-0 bottom-0 z-40 mx-auto max-w-3xl rounded-t-3xl border-t border-x border-white/15 bg-slate-950/95 backdrop-blur-2xl shadow-[0_-20px_60px_rgba(0,0,0,0.85)] transition-transform duration-300 ease-out ${isDrawerOpen ? "translate-y-0" : "translate-y-[calc(100%-56px)]"
-              }`}
+        <main className="relative z-10 h-[calc(100vh-61px)] flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
+          {/* 左／中主視覺區：音樂卡片（含一鍵加入單曲與後台資料庫檢索一鍵加入整張專輯） */}
+          <div
+            ref={linkfireScrollRef}
+            className="flex-1 lg:overflow-y-auto px-4 py-6 flex flex-col items-center"
           >
-            <div
-              onClick={() => setIsDrawerOpen(!isDrawerOpen)}
-              className="cursor-pointer px-6 pt-3 pb-3.5 border-b border-white/10 flex flex-col items-center"
-            >
-              <div className="h-1.5 w-12 rounded-full bg-white/25 mb-2" />
-              <div className="w-full flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-bold text-white">相似音樂推薦</span>
-                  <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] text-emerald-300">
-                    {recommendations.seed_track?.subgenre || linkfireCard?.subgenre || "風格鎖定"}
-                  </span>
-                </div>
-                <span className="text-xs text-slate-400 hover:text-white">
-                  {isDrawerOpen ? "點擊收合 ↓" : "點擊展開 ↑"}
-                </span>
+            {linkfireCard && !cardLoading ? (
+              <LinkfireCard
+                key={linkfireCard.track_id}
+                card={linkfireCard}
+                apiBaseUrl={API_BASE_URL}
+                jwtToken={jwtToken}
+                connectedPlatforms={{
+                  spotify: platformStatus.spotify.connected,
+                  google: platformStatus.google.connected,
+                }}
+                currentVote={userVotes[linkfireCard.track_id] || null}
+                onCrowdVote={handleCrowdVote}
+                onVoteSubmitted={() => {
+                  fetchUserLibrary();
+                }}
+                onRequestConnectPlatform={() => setIsAuthModalOpen(true)}
+              />
+            ) : (
+              <div className="my-auto rounded-3xl border border-white/10 bg-slate-900/60 p-10 text-center text-sm text-slate-300">
+                正在載入所選音樂 Card...
               </div>
+            )}
+          </div>
+
+          {/* 右側常駐敞開資訊欄：相似音樂推薦（同張專輯 / 同一藝人 / 同風格精選） */}
+          <aside className="w-full lg:w-[400px] xl:w-[440px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/15 bg-slate-950/80 backdrop-blur-2xl flex flex-col lg:h-full">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/10">
+              <h2 className="text-sm font-bold text-white tracking-wide">相似音樂推薦</h2>
+              <span className="truncate rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] text-emerald-300">
+                {recommendations.seed_track?.subgenre || linkfireCard?.subgenre || "風格鎖定"}
+              </span>
             </div>
 
-            <div className="p-5 max-h-[65vh] overflow-y-auto">
-              <div className="grid grid-cols-3 gap-2 rounded-2xl bg-slate-900 p-1.5 border border-white/10 mb-4">
+            <div className="px-4 pt-3.5 pb-2 border-b border-white/5">
+              <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-900 p-1 border border-white/10">
                 {(
                   [
                     { key: "same_album", label: "同張專輯" },
@@ -922,10 +858,11 @@ export default function CrowdSonicSingleScreenApp() {
                       key={t.key}
                       type="button"
                       onClick={() => setActiveTier(t.key)}
-                      className={`rounded-xl py-2.5 px-3 text-center transition ${active
-                        ? "bg-emerald-400 text-slate-950 font-bold shadow"
-                        : "text-slate-300 hover:bg-white/5"
-                        }`}
+                      className={`rounded-lg py-2 px-2 text-center transition ${
+                        active
+                          ? "bg-emerald-400 text-slate-950 font-bold shadow"
+                          : "text-slate-300 hover:bg-white/5"
+                      }`}
                     >
                       <div className="text-xs">{t.label}</div>
                       <div className="text-[10px] opacity-75">
@@ -935,7 +872,9 @@ export default function CrowdSonicSingleScreenApp() {
                   );
                 })}
               </div>
+            </div>
 
+            <div className="flex-1 lg:overflow-y-auto px-4 py-3 space-y-3">
               {recLoading && currentTierItems.length === 0 ? (
                 <div className="rounded-2xl border border-white/10 bg-slate-900/50 p-6 text-center text-xs text-slate-400">
                   正在為您載入相似推薦曲目...
@@ -945,61 +884,59 @@ export default function CrowdSonicSingleScreenApp() {
                   此分類目前沒有更多未聽曲目，請切換至上方其他推薦分類！
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  {currentTierItems.map((rec) => (
-                    <div
-                      key={rec.track_id}
-                      onMouseEnter={() => prefetchTrackCard(rec.track_id)}
-                      onClick={() => handleSelectTrackToLinkfire(rec.track_id, rec)}
-                      className="cursor-pointer rounded-2xl border border-white/10 bg-slate-900/75 hover:bg-slate-900 hover:border-emerald-400/50 p-3.5 transition flex flex-col justify-between group shadow-lg"
-                    >
-                      <div className="flex items-start gap-3.5">
-                        <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-xl bg-slate-800 border border-white/10 shadow">
-                          {rec.cover_url ? (
-                            <img
-                              src={rec.cover_url}
-                              alt={rec.title}
-                              className="h-full w-full object-cover group-hover:scale-105 transition duration-300"
-                            />
-                          ) : (
-                            <div className="flex h-full w-full items-center justify-center text-xl">
-                              🎵
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-2">
-                            <h4 className="text-sm font-bold text-white group-hover:text-emerald-300 transition truncate">
-                              {rec.title}
-                            </h4>
-                            <span className="shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
-                              {Math.round(rec.bpm)} BPM
-                            </span>
+                currentTierItems.map((rec) => (
+                  <div
+                    key={rec.track_id}
+                    onMouseEnter={() => prefetchTrackCard(rec.track_id)}
+                    onClick={() => handleSelectTrackToLinkfire(rec.track_id, rec)}
+                    className="cursor-pointer rounded-2xl border border-white/10 bg-slate-900/75 hover:bg-slate-900 hover:border-emerald-400/50 p-3.5 transition flex flex-col justify-between group shadow-lg"
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-slate-800 border border-white/10 shadow">
+                        {rec.cover_url ? (
+                          <img
+                            src={rec.cover_url}
+                            alt={rec.title}
+                            className="h-full w-full object-cover group-hover:scale-105 transition duration-300"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-lg">
+                            🎵
                           </div>
-                          <p className="text-xs text-slate-400 truncate mt-0.5">
-                            {rec.artist_name} · {rec.album_title}
-                          </p>
-                          <p className="text-[11px] text-slate-300 mt-1.5 line-clamp-2 leading-relaxed">
-                            {rec.llm_crowd_rationale}
-                          </p>
-                        </div>
+                        )}
                       </div>
 
-                      <div className="mt-3 pt-2.5 border-t border-white/5 flex items-center justify-between">
-                        <span className="text-[11px] text-slate-400">
-                          {rec.subgenre || rec.genre}
-                        </span>
-                        <span className="rounded-xl bg-emerald-400/15 group-hover:bg-emerald-400 text-emerald-300 group-hover:text-slate-950 px-3 py-1 text-xs font-bold transition">
-                          切換至此音樂 Card →
-                        </span>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-sm font-bold text-white group-hover:text-emerald-300 transition truncate">
+                            {rec.title}
+                          </h4>
+                          <span className="shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
+                            {Math.round(rec.bpm)} BPM
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-400 truncate mt-0.5">
+                          {rec.artist_name} · {rec.album_title}
+                        </p>
+                        <p className="text-[11px] text-slate-300 mt-1.5 line-clamp-2 leading-relaxed">
+                          {rec.llm_crowd_rationale}
+                        </p>
                       </div>
                     </div>
-                  ))}
-                </div>
+
+                    <div className="mt-3 pt-2.5 border-t border-white/5 flex items-center justify-between">
+                      <span className="text-[11px] text-slate-400">
+                        {rec.subgenre || rec.genre}
+                      </span>
+                      <span className="rounded-xl bg-emerald-400/15 group-hover:bg-emerald-400 text-emerald-300 group-hover:text-slate-950 px-3 py-1 text-xs font-bold transition">
+                        切換至此音樂 Card →
+                      </span>
+                    </div>
+                  </div>
+                ))
               )}
             </div>
-          </section>
+          </aside>
         </main>
       )}
 

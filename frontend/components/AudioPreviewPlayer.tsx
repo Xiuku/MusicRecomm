@@ -164,18 +164,31 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
             className="h-11 w-11 rounded-full bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-slate-950 font-bold flex items-center justify-center transition transform active:scale-95 shadow-lg shadow-emerald-500/25"
           >
             {loadingAudio ? (
-              <span className="text-xs">...</span>
+              <span className="text-xs text-slate-950">...</span>
             ) : isPlaying ? (
-              <span className="text-sm tracking-tighter">❚❚</span>
+              <svg
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                className="h-5 w-5 fill-slate-950"
+              >
+                <rect x="6" y="5" width="4" height="14" rx="1" />
+                <rect x="14" y="5" width="4" height="14" rx="1" />
+              </svg>
             ) : (
-              <span className="text-base ml-0.5">▶</span>
+              <svg
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                className="h-5 w-5 fill-slate-950 ml-0.5"
+              >
+                <path d="M7 5.25a.75.75 0 0 1 1.14-.64l11.25 6.75a.75.75 0 0 1 0 1.28L8.14 19.39A.75.75 0 0 1 7 18.75V5.25Z" />
+              </svg>
             )}
           </button>
 
           <div>
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold tracking-wide text-emerald-300">
-                15 秒精華副歌試聽
+                副歌試聽
               </span>
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-slate-200">
                 {Math.round(bpm)} BPM
