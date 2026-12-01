@@ -29,7 +29,7 @@ async def get_progressive_recommendations(
         default=None,
         description="Filter or start at specific tier: 'same_album', 'same_artist', 'same_genre', or 'all'",
     ),
-    limit_per_tier: int = Query(default=5, ge=1, le=20),
+    limit_per_tier: int = Query(default=10, ge=1, le=25),
     current_user: Optional[User] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:

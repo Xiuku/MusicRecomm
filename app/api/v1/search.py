@@ -3,7 +3,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_optional_user
@@ -28,7 +28,7 @@ async def disambiguate_search(
         default=True,
         description="Include unofficial/cover/remix/karaoke variants to demonstrate heuristic trust scoring",
     ),
-    limit: int = Query(default=15, ge=1, le=50),
+    limit: int = Query(default=60, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     """
@@ -56,14 +56,17 @@ async def vote_stream_authenticity(
     Submit a crowd wisdom verification vote (`upvote`, `downvote`, or `complete_15s`)
     and record a `preview` or `dwell` action in `UserHistory`.
     """
-    if payload.vote_type not in ("upvote", "downvote", "complete_15s"):
-        raise HTTPException(status_code=400, detail="vote_type must be 'upvote', 'downvote', or 'complete_15s'")
+    if payload.vote_type not in ("upvote", "downvote", "cancel", "complete_15s"):
+        raise HTTPException(
+            status_code=400,
+            detail="vote_type must be 'upvote', 'downvote', 'cancel', or 'complete_15s'",
+        )
 
     # Check if authenticated user already cast an upvote/downvote on this track
     existing_vote_entry: Optional[UserHistory] = None
     effective_previous_vote = payload.previous_vote
 
-    if current_user and payload.vote_type in ("upvote", "downvote"):
+    if current_user and payload.vote_type in ("upvote", "downvote", "cancel"):
         hist_res = await db.execute(
             select(UserHistory)
             .where(
@@ -87,16 +90,25 @@ async def vote_stream_authenticity(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if existing_vote_entry and payload.vote_type in ("upvote", "downvote"):
+    if payload.vote_type == "cancel":
+        if current_user:
+            await db.execute(
+                delete(UserHistory).where(
+                    UserHistory.user_id == current_user.id,
+                    UserHistory.track_id == payload.track_id,
+                    UserHistory.note.in_(["vote:upvote", "vote:downvote"]),
+                )
+            )
+    elif existing_vote_entry and payload.vote_type in ("upvote", "downvote"):
         existing_vote_entry.note = f"vote:{payload.vote_type}"
     else:
-        action_name = "preview" if payload.vote_type == "complete_15s" else "dwell"
+        action_name = "preview" if payload.vote_type == "complete_15s" else "vote"
         history_entry = UserHistory(
             user_id=current_user.id if current_user else None,
             track_id=payload.track_id,
             action=action_name,
             hierarchy_tier="search",
-            dwell_seconds=15.0 if payload.vote_type == "complete_15s" else 5.0,
+            dwell_seconds=15.0 if payload.vote_type == "complete_15s" else 0.0,
             note=f"vote:{payload.vote_type}",
         )
         db.add(history_entry)

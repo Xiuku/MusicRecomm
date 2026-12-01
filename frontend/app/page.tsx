@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import LinkfireCard, { LinkfireCardData } from "../components/LinkfireCard";
+import MusicLibrarySidebar, { LibraryTrackItem } from "../components/MusicLibrarySidebar";
 import PlatformConnectButton from "../components/PlatformConnectButton";
 
 const API_BASE_URL =
@@ -66,6 +67,10 @@ export default function CrowdSonicSingleScreenApp() {
   const [currentView, setCurrentView] = useState<"search" | "linkfire">("search");
   // 抽屜式推薦歌單開關 (於 Linkfire 畫面下滑或點擊底部抽屜開啟)
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  // 左側個人音樂櫃 Sidebar 開關与狀態 (歷史閱覽 / 喜歡的音樂)
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [viewHistory, setViewHistory] = useState<LibraryTrackItem[]>([]);
+  const [likedTracks, setLikedTracks] = useState<LibraryTrackItem[]>([]);
   // 登入與串流平台綁定彈窗開關
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
@@ -225,11 +230,86 @@ export default function CrowdSonicSingleScreenApp() {
     }
   }, [jwtToken]);
 
+  const fetchUserLibrary = useCallback(async () => {
+    if (!jwtToken) return;
+    try {
+      const resp = await fetch(`${API_BASE_URL}/auth/library`, {
+        headers: { Authorization: `Bearer ${jwtToken}` },
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      setViewHistory(data.view_history || []);
+      setLikedTracks(data.liked_tracks || []);
+      if (data.votes_map) {
+        setUserVotes(data.votes_map);
+      }
+    } catch (err) {
+      console.error("無法取得音樂櫃紀錄:", err);
+    }
+  }, [jwtToken]);
+
+  const recordTrackViewToLibrary = useCallback(
+    async (
+      trackId: string,
+      meta?: DisambiguatedTrack | ProgressiveRecommendationItem | LibraryTrackItem
+    ) => {
+      if (meta) {
+        const optimisticItem: LibraryTrackItem = {
+          track_id: trackId,
+          title: meta.title,
+          artist_name: meta.artist_name,
+          album_title: meta.album_title,
+          genre: meta.genre,
+          subgenre: meta.subgenre,
+          duration_seconds: meta.duration_seconds,
+          chorus_start_sec: meta.chorus_start_sec,
+          cover_url: meta.cover_url,
+        };
+        setViewHistory((prev) => [
+          optimisticItem,
+          ...prev.filter((item) => item.track_id !== trackId),
+        ]);
+      }
+
+      if (!jwtToken) return;
+      try {
+        await fetch(`${API_BASE_URL}/auth/library/view`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${jwtToken}`,
+          },
+          body: JSON.stringify({ track_id: trackId }),
+        });
+        if (!meta) {
+          fetchUserLibrary();
+        }
+      } catch {
+        // ignore telemetry errors
+      }
+    },
+    [jwtToken, fetchUserLibrary]
+  );
+
+  const handleClearViewHistory = async () => {
+    setViewHistory([]);
+    if (!jwtToken) return;
+    try {
+      await fetch(`${API_BASE_URL}/auth/library/view`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${jwtToken}` },
+      });
+    } catch {
+      // ignore
+    }
+  };
+
   const fetchDisambiguation = useCallback(async () => {
     try {
       const params = new URLSearchParams({
         q: searchQuery,
         include_unverified: String(includeUnverified),
+        limit: "60",
       });
       const resp = await fetch(`${API_BASE_URL}/search/disambiguate?${params.toString()}`);
       if (!resp.ok) return;
@@ -279,7 +359,9 @@ export default function CrowdSonicSingleScreenApp() {
       const headers: Record<string, string> = {};
       if (jwtToken) headers["Authorization"] = `Bearer ${jwtToken}`;
 
-      fetch(`${API_BASE_URL}/recommendations/progressive/${trackId}`, { headers })
+      fetch(`${API_BASE_URL}/recommendations/progressive/${trackId}?limit_per_tier=10`, {
+        headers,
+      })
         .then(async (recResp) => {
           if (!recResp.ok) return;
           const recData = await recResp.json();
@@ -302,7 +384,8 @@ export default function CrowdSonicSingleScreenApp() {
 
   useEffect(() => {
     refreshProfileConnections();
-  }, [refreshProfileConnections]);
+    fetchUserLibrary();
+  }, [refreshProfileConnections, fetchUserLibrary]);
 
   useEffect(() => {
     fetchDisambiguation();
@@ -316,7 +399,7 @@ export default function CrowdSonicSingleScreenApp() {
 
   // 利用搜尋或推薦清單現有資料建立即時樂觀卡片 (0ms 切換零等待)，同時背景補齊完整串流連結
   const buildOptimisticCard = (
-    item: DisambiguatedTrack | ProgressiveRecommendationItem
+    item: DisambiguatedTrack | ProgressiveRecommendationItem | LibraryTrackItem
   ): LinkfireCardData => {
     const q = encodeURIComponent(`${item.title} ${item.artist_name}`);
     return {
@@ -361,15 +444,17 @@ export default function CrowdSonicSingleScreenApp() {
     };
   };
 
-  // 無論從「主畫面搜尋」或「下方推薦抽屜」點選曲目：
-  // 立即以 0ms 樂觀/快取資料顯示中央音樂 Card，並自動收合抽屜
+  // 無論從「主畫面搜尋」、「下方推薦抽屜」或「左側音樂櫃 Sidebar」點選曲目：
+  // 立即以 0ms 樂觀/快取資料顯示中央音樂 Card、記錄歷史閱覽，並自動收合抽屜
   const handleSelectTrackToLinkfire = (
     trackId: string,
-    previewMeta?: DisambiguatedTrack | ProgressiveRecommendationItem
+    previewMeta?: DisambiguatedTrack | ProgressiveRecommendationItem | LibraryTrackItem
   ) => {
     setIsDrawerOpen(false);
     setCurrentView("linkfire");
     setActiveTier("same_album");
+
+    recordTrackViewToLibrary(trackId, previewMeta);
 
     if (cardCacheRef.current[trackId]) {
       setLinkfireCard(cardCacheRef.current[trackId]);
@@ -402,10 +487,25 @@ export default function CrowdSonicSingleScreenApp() {
       .catch(() => { });
   };
 
-  // 單邊互斥 Up / Down 投票
+  // 單邊互斥 + 可取消（再次點擊已選按鈕即恢復「不推薦也不討厭」中立狀態）
+  // 且點擊後僅在本地與背景音樂櫃更新狀態，絕不重新重排或重刷當前瀏覽畫面！
   const handleCrowdVote = async (trackId: string, voteType: "upvote" | "downvote") => {
+    if (votingTrackId === trackId) return;
+
     const previousVote = userVotes[trackId] || null;
-    if (previousVote === voteType || votingTrackId === trackId) return;
+    const isCanceling = previousVote === voteType;
+    const apiVoteType = isCanceling ? "cancel" : voteType;
+
+    // 樂觀即時更新按鈕狀態，畫面位置與曲目排序保持 100% 穩定不跳動
+    setUserVotes((prev) => {
+      const next = { ...prev };
+      if (isCanceling) {
+        delete next[trackId];
+      } else {
+        next[trackId] = voteType;
+      }
+      return next;
+    });
 
     setVotingTrackId(trackId);
     try {
@@ -417,14 +517,25 @@ export default function CrowdSonicSingleScreenApp() {
         headers,
         body: JSON.stringify({
           track_id: trackId,
-          vote_type: voteType,
+          vote_type: apiVoteType,
           previous_vote: previousVote,
         }),
       });
 
       if (resp.ok) {
-        setUserVotes((prev) => ({ ...prev, [trackId]: voteType }));
-        fetchDisambiguation();
+        // 僅在背景靜默同步左側音樂櫃「喜歡的音樂」清單，不呼叫 fetchDisambiguation() 避免畫面列表重整跳動
+        fetchUserLibrary();
+      } else {
+        // 若請求失敗則復原按鈕狀態
+        setUserVotes((prev) => {
+          const reverted = { ...prev };
+          if (previousVote) {
+            reverted[trackId] = previousVote;
+          } else {
+            delete reverted[trackId];
+          }
+          return reverted;
+        });
       }
     } finally {
       setVotingTrackId(null);
@@ -520,9 +631,29 @@ export default function CrowdSonicSingleScreenApp() {
         </div>
       )}
 
+      {/* 左側收合式個人音樂櫃 Sidebar（歷史閱覽 / 喜歡的音樂，無小圖示純文字條列） */}
+      <MusicLibrarySidebar
+        isOpen={isSidebarOpen}
+        onClose={() => setIsSidebarOpen(false)}
+        username={currentUser?.username || null}
+        activeTrackId={currentView === "linkfire" ? selectedTrackId : undefined}
+        viewHistory={viewHistory}
+        likedTracks={likedTracks}
+        onSelectTrack={(item) => handleSelectTrackToLinkfire(item.track_id, item)}
+        onClearHistory={handleClearViewHistory}
+      />
+
       {/* 頂部懸浮導覽列 */}
       <header className="relative z-30 flex items-center justify-between px-5 py-3.5 border-b border-white/10 bg-slate-950/60 backdrop-blur-xl">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setIsSidebarOpen(true)}
+            className="rounded-full bg-white/10 hover:bg-white/20 border border-white/15 px-3.5 py-1.5 text-xs font-semibold text-white transition"
+          >
+            音樂櫃
+          </button>
+
           {currentView === "linkfire" ? (
             <button
               type="button"
@@ -530,13 +661,12 @@ export default function CrowdSonicSingleScreenApp() {
                 setIsDrawerOpen(false);
                 setCurrentView("search");
               }}
-              className="flex items-center gap-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 px-3.5 py-1.5 text-xs font-semibold text-white transition"
+              className="flex items-center gap-1.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 px-3.5 py-1.5 text-xs font-semibold text-slate-200 transition"
             >
-              <span>← 返回搜尋</span>
+              <span>返回搜尋</span>
             </button>
           ) : (
-            <div className="flex items-center gap-2.5">
-              <span className="h-3 w-3 rounded-full bg-emerald-400 shadow-[0_0_12px_#34d399]" />
+            <div className="flex items-center gap-2 ml-1">
               <span className="text-base font-bold tracking-tight text-white">
                 CrowdSonic <span className="text-emerald-400 font-normal text-xs">音樂探索</span>
               </span>
@@ -668,25 +798,27 @@ export default function CrowdSonicSingleScreenApp() {
                       >
                         <button
                           type="button"
-                          disabled={isUpvoted || votingTrackId === item.track_id}
+                          disabled={votingTrackId === item.track_id}
                           onClick={() => handleCrowdVote(item.track_id, "upvote")}
-                          title="推薦此音源"
-                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isUpvoted
-                            ? "bg-emerald-400 text-slate-950 border-emerald-300 cursor-default"
-                            : "bg-white/5 hover:bg-emerald-500/20 text-slate-300 border-white/10"
-                            }`}
+                          title={isUpvoted ? "再次點擊可取消推薦" : "推薦此音源"}
+                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${
+                            isUpvoted
+                              ? "bg-emerald-400 text-slate-950 border-emerald-300 hover:bg-emerald-300"
+                              : "bg-white/5 hover:bg-emerald-500/20 text-slate-300 border-white/10"
+                          }`}
                         >
                           ▲
                         </button>
                         <button
                           type="button"
-                          disabled={isDownvoted || votingTrackId === item.track_id}
+                          disabled={votingTrackId === item.track_id}
                           onClick={() => handleCrowdVote(item.track_id, "downvote")}
-                          title="回報非官方或錯誤音源"
-                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isDownvoted
-                            ? "bg-rose-500 text-white border-rose-400 cursor-default"
-                            : "bg-white/5 hover:bg-rose-500/20 text-slate-400 border-white/10"
-                            }`}
+                          title={isDownvoted ? "再次點擊可取消不喜歡" : "回報非官方或錯誤音源"}
+                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${
+                            isDownvoted
+                              ? "bg-rose-500 text-white border-rose-400 hover:bg-rose-400"
+                              : "bg-white/5 hover:bg-rose-500/20 text-slate-400 border-white/10"
+                          }`}
                         >
                           ▼
                         </button>
@@ -722,7 +854,7 @@ export default function CrowdSonicSingleScreenApp() {
               currentVote={userVotes[linkfireCard.track_id] || null}
               onCrowdVote={handleCrowdVote}
               onVoteSubmitted={() => {
-                fetchDisambiguation();
+                fetchUserLibrary();
               }}
               onRequestConnectPlatform={() => setIsAuthModalOpen(true)}
             />

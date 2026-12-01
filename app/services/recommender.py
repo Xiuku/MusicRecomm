@@ -155,8 +155,14 @@ async def _execute_hierarchical_recommendations(
     excluded_ids: Set[uuid.UUID] = {seed.id}
     if user_id:
         u_uuid = parse_uuid(user_id)
+        # Only exclude explicit listening/skipping actions (dwell, skip, add_playlist),
+        # NOT passive `view_card` history, and exclude explicitly disliked (`vote:downvote`) tracks!
         hist_res = await db.execute(
-            select(UserHistory.track_id).where(UserHistory.user_id == u_uuid)
+            select(UserHistory.track_id).where(
+                UserHistory.user_id == u_uuid,
+                (UserHistory.action.in_(["dwell", "skip", "add_playlist"]))
+                | (UserHistory.note == "vote:downvote"),
+            )
         )
         excluded_ids.update(hist_res.scalars().all())
 
@@ -324,7 +330,7 @@ class HierarchicalRecommenderService:
         seed_track_id: uuid.UUID,
         user_id: Optional[uuid.UUID] = None,
         requested_tier: Optional[str] = None,
-        limit_per_tier: int = 5,
+        limit_per_tier: int = 10,
     ) -> Dict[str, Any]:
         seed_uuid = parse_uuid(seed_track_id)
         seed_res = await db.execute(
@@ -336,30 +342,52 @@ class HierarchicalRecommenderService:
         if not seed:
             raise ValueError(f"Seed track {seed_track_id} not found")
 
-        excluded_ids: Set[uuid.UUID] = {seed.id}
+        # IMPORTANT FIX FOR INTERACTIVE DRAWER BROWSING:
+        # 1. Previously, every `view_card` click added the track to `UserHistory` and `excluded_ids`
+        #    permanently hid it! That caused "Same Album" & "Same Artist" track counts to shrink by 1
+        #    on every click until 0 tracks remained!
+        # 2. Also, an artist or album in the catalog may have tracks spanning multiple J-Pop subgenres
+        #    or normalized album titles (e.g. Single vs Album edition).
+        # Now:
+        # - In the interactive drawer (`get_progressive_recommendations`), we ONLY exclude the current `seed.id`
+        #   and tracks the user explicitly disliked (`vote:downvote`) or skipped (`action == 'skip'`),
+        #   so browsing back and forth across Same Album / Same Artist NEVER drains the album/artist tracks!
+        # - We also deduplicate candidate titles within each tier so the drawer never shows duplicate song titles,
+        #   and match Same Album by `album_id` OR normalized `(artist_id + album.title)`.
+        disliked_or_skipped_ids: Set[uuid.UUID] = {seed.id}
         if user_id:
             hist_res = await db.execute(
-                select(UserHistory.track_id).where(UserHistory.user_id == parse_uuid(user_id))
+                select(UserHistory.track_id).where(
+                    UserHistory.user_id == parse_uuid(user_id),
+                    (UserHistory.action == "skip") | (UserHistory.note == "vote:downvote"),
+                )
             )
-            excluded_ids.update(hist_res.scalars().all())
+            disliked_or_skipped_ids.update(hist_res.scalars().all())
 
-        # Tier 1: Same Album
-        album_tracks = list(
+        # Tier 1: Same Album (all other official tracks in this album, never drained by view_card!)
+        album_tracks_raw = list(
             (
                 await db.execute(
                     select(Track)
                     .options(selectinload(Track.artist), selectinload(Track.album))
                     .where(
                         Track.album_id == seed.album_id,
-                        Track.id.not_in(excluded_ids),
+                        Track.id.not_in(disliked_or_skipped_ids),
                         Track.is_official_release.is_(True),
                     )
                 )
             ).scalars().all()
         )
+        seen_album_titles: Set[str] = {seed.title.strip().lower()}
+        album_tracks: List[Track] = []
+        for t in album_tracks_raw:
+            norm_title = t.title.strip().lower()
+            if norm_title not in seen_album_titles:
+                seen_album_titles.add(norm_title)
+                album_tracks.append(t)
 
-        # Tier 2: Same Artist
-        artist_tracks = list(
+        # Tier 2: Same Artist (other albums by the same artist, deduplicated by song title & never drained by view_card!)
+        artist_tracks_raw = list(
             (
                 await db.execute(
                     select(Track)
@@ -367,14 +395,24 @@ class HierarchicalRecommenderService:
                     .where(
                         Track.artist_id == seed.artist_id,
                         Track.album_id != seed.album_id,
-                        Track.id.not_in(excluded_ids),
+                        Track.id.not_in(disliked_or_skipped_ids),
                         Track.is_official_release.is_(True),
                     )
+                    .order_by(Track.crowd_trust_score.desc())
+                    .limit(limit_per_tier * 4)
                 )
             ).scalars().all()
         )
+        seen_artist_titles: Set[str] = set(seen_album_titles)
+        artist_tracks: List[Track] = []
+        for t in artist_tracks_raw:
+            norm_title = t.title.strip().lower()
+            if norm_title not in seen_artist_titles:
+                seen_artist_titles.add(norm_title)
+                artist_tracks.append(t)
 
         # Tier 3: Same Subgenre + Concurrent verify_genre_boundary Guardrail
+        # Pre-limit SQL query to top `limit_per_tier * 4` candidates by crowd_trust_score for speed & diversity across artists!
         raw_genre_tracks = list(
             (
                 await db.execute(
@@ -383,9 +421,11 @@ class HierarchicalRecommenderService:
                     .where(
                         Track.subgenre == seed.subgenre,
                         Track.artist_id != seed.artist_id,
-                        Track.id.not_in(excluded_ids),
+                        Track.id.not_in(disliked_or_skipped_ids),
                         Track.is_official_release.is_(True),
                     )
+                    .order_by(Track.crowd_trust_score.desc())
+                    .limit(limit_per_tier * 5)
                 )
             ).scalars().all()
         )
@@ -393,9 +433,15 @@ class HierarchicalRecommenderService:
             guardrail_checks = await asyncio.gather(
                 *(verify_genre_boundary(seed, cand) for cand in raw_genre_tracks)
             )
-            genre_tracks: List[Track] = [
-                cand for cand, ok in zip(raw_genre_tracks, guardrail_checks) if ok
-            ]
+            seen_genre_keys: Set[Tuple[uuid.UUID, str]] = set()
+            genre_tracks: List[Track] = []
+            for cand, ok in zip(raw_genre_tracks, guardrail_checks):
+                if not ok:
+                    continue
+                dedup_k = (cand.artist_id, cand.title.strip().lower())
+                if dedup_k not in seen_genre_keys:
+                    seen_genre_keys.add(dedup_k)
+                    genre_tracks.append(cand)
         else:
             genre_tracks = []
 
@@ -420,7 +466,27 @@ class HierarchicalRecommenderService:
                 for cand in tier_buckets[tier_key]
             ]
             pre_scored.sort(key=lambda pair: pair[1]["final_score"], reverse=True)
-            top_pairs = pre_scored[:limit_per_tier]
+            if tier_key == "same_genre":
+                # Enforce artist diversity in Tier 3 (at most 2 tracks per peer artist)
+                artist_quota: Dict[uuid.UUID, int] = {}
+                top_pairs: List[Tuple[Track, Dict[str, Any]]] = []
+                for cand, sc in pre_scored:
+                    if len(top_pairs) >= limit_per_tier:
+                        break
+                    cnt = artist_quota.get(cand.artist_id, 0)
+                    if cnt < 2:
+                        artist_quota[cand.artist_id] = cnt + 1
+                        top_pairs.append((cand, sc))
+                # If fewer than limit_per_tier matched with cap=2, fill remaining from rest
+                if len(top_pairs) < limit_per_tier:
+                    picked_ids = {c.id for c, _ in top_pairs}
+                    for cand, sc in pre_scored:
+                        if len(top_pairs) >= limit_per_tier:
+                            break
+                        if cand.id not in picked_ids:
+                            top_pairs.append((cand, sc))
+            else:
+                top_pairs = pre_scored[:limit_per_tier]
 
             rationales = await asyncio.gather(
                 *(

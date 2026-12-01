@@ -213,7 +213,7 @@ class DisambiguationService:
         db: AsyncSession,
         query: str,
         include_unverified: bool = True,
-        limit: int = 15,
+        limit: int = 60,
     ) -> Dict[str, Any]:
         """
         Query Spotify and YouTube Music search endpoints simultaneously via `asyncio.gather`,
@@ -298,15 +298,16 @@ class DisambiguationService:
         cls,
         db: AsyncSession,
         track_id: uuid.UUID,
-        vote_type: str,  # "upvote" | "downvote" | "complete_15s"
+        vote_type: str,  # "upvote" | "downvote" | "cancel" | "complete_15s"
         previous_vote: Optional[str] = None,  # "upvote" | "downvote" | None
     ) -> Dict[str, Any]:
         """
-        Update crowd trust counters in real time when listeners validate or flag a stream.
-        Enforces mutually exclusive upvote/downvote selection per user:
-        - Switching from 'upvote' to 'downvote' decrements crowd_upvotes and increments crowd_downvotes.
-        - Switching from 'downvote' to 'upvote' decrements crowd_downvotes and increments crowd_upvotes.
-        - Repeating the exact same vote_type is idempotent (no duplicate increments).
+        Update crowd trust counters in real time when listeners validate, flag, or unvote a stream.
+        Supports:
+        - Mutually exclusive upvote/downvote selection per user.
+        - Canceling (`vote_type == 'cancel'`) an existing upvote or downvote back to neutral (None),
+          cleanly rolling back the user's previous counter delta!
+        - Repeating the exact same vote_type is idempotent.
         """
         result = await db.execute(
             select(Track)
@@ -317,9 +318,18 @@ class DisambiguationService:
         if not track:
             raise ValueError(f"Track {track_id} not found")
 
-        if vote_type in ("upvote", "downvote"):
+        resulting_user_vote: Optional[str] = previous_vote
+
+        if vote_type == "cancel":
+            if previous_vote == "upvote":
+                track.crowd_upvotes = max(0, track.crowd_upvotes - 1)
+                track.view_count = max(1, track.view_count - 25_000)
+            elif previous_vote == "downvote":
+                track.crowd_downvotes = max(0, track.crowd_downvotes - 1)
+            resulting_user_vote = None
+
+        elif vote_type in ("upvote", "downvote"):
             if previous_vote == vote_type:
-                # Already voted the same side -> idempotent no-op
                 metrics = cls.compute_disambiguation_metrics(track)
                 return {
                     "track_id": str(track.id),
@@ -341,6 +351,8 @@ class DisambiguationService:
                 track.view_count += 25_000
             else:
                 track.crowd_downvotes += 1
+            resulting_user_vote = vote_type
+
         elif vote_type == "complete_15s":
             track.crowd_upvotes += 1
             track.view_count += 10_000
@@ -355,6 +367,6 @@ class DisambiguationService:
             "track_id": str(track.id),
             "title": track.title,
             "version_tag": track.version_tag,
-            "user_vote": vote_type if vote_type in ("upvote", "downvote") else previous_vote,
+            "user_vote": resulting_user_vote,
             "updated_trust_metrics": metrics,
         }

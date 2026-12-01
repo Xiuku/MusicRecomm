@@ -184,23 +184,25 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
             <div className="inline-flex items-center gap-1 rounded-full bg-black/40 p-1 border border-white/10">
               <button
                 type="button"
-                disabled={isUpvoted}
                 onClick={() => onCrowdVote(card.track_id, "upvote")}
-                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${isUpvoted
-                    ? "bg-emerald-400 text-slate-950 font-bold cursor-default"
+                title={isUpvoted ? "再次點擊可取消推薦" : "推薦此音源"}
+                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${
+                  isUpvoted
+                    ? "bg-emerald-400 text-slate-950 font-bold hover:bg-emerald-300"
                     : "text-slate-300 hover:text-emerald-300"
-                  }`}
+                }`}
               >
                 ▲ Like
               </button>
               <button
                 type="button"
-                disabled={isDownvoted}
                 onClick={() => onCrowdVote(card.track_id, "downvote")}
-                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${isDownvoted
-                    ? "bg-rose-500 text-white font-bold cursor-default"
+                title={isDownvoted ? "再次點擊可取消不喜歡" : "標記不喜歡"}
+                className={`rounded-full px-2.5 py-0.5 text-xs font-medium transition ${
+                  isDownvoted
+                    ? "bg-rose-500 text-white font-bold hover:bg-rose-400"
                     : "text-slate-400 hover:text-rose-300"
-                  }`}
+                }`}
               >
                 ▼ Dislike
               </button>

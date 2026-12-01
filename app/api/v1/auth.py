@@ -1,10 +1,13 @@
-from typing import Any, Dict, Optional
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.security import (
@@ -14,6 +17,8 @@ from app.core.security import (
     verify_password,
 )
 from app.models.base import get_db
+from app.models.history import UserHistory
+from app.models.track import Track
 from app.models.user import User, UserPlatformAuth
 from app.services.oauth_service import OAuthService
 
@@ -262,6 +267,113 @@ async def platform_oauth_callback(
     </html>
     """
     return HTMLResponse(content=html_content)
+
+
+class RecordViewRequest(BaseModel):
+    track_id: uuid.UUID
+
+
+@router.get("/library")
+async def get_user_music_library(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    Return the user's Sidebar Music Library:
+    1. `view_history`: Ordered list of tracks clicked to open in Linkfire Card (`action == 'view_card'`).
+    2. `liked_tracks`: Ordered list of tracks liked/upvoted by the user (`note == 'vote:upvote'`).
+    3. `votes_map`: Map of `{track_id: 'upvote' | 'downvote'}` to sync button state across sessions.
+    """
+    stmt = (
+        select(UserHistory, Track)
+        .join(Track, UserHistory.track_id == Track.id)
+        .options(selectinload(Track.artist), selectinload(Track.album))
+        .where(UserHistory.user_id == current_user.id)
+        .order_by(UserHistory.timestamp.desc())
+    )
+    rows = (await db.execute(stmt)).all()
+
+    view_history: List[Dict[str, Any]] = []
+    seen_views: set = set()
+
+    liked_tracks: List[Dict[str, Any]] = []
+    votes_map: Dict[str, str] = {}
+
+    for hist, track in rows:
+        tid = str(track.id)
+        item_payload = {
+            "track_id": tid,
+            "title": track.title,
+            "artist_name": track.artist.name if track.artist else "Unknown Artist",
+            "album_title": track.album.title if track.album else "",
+            "genre": track.genre,
+            "subgenre": track.subgenre,
+            "duration_seconds": track.duration_seconds,
+            "chorus_start_sec": track.chorus_start_sec,
+            "cover_url": track.cover_url or (track.album.cover_url if track.album else None),
+        }
+
+        if hist.action == "view_card" and tid not in seen_views:
+            seen_views.add(tid)
+            view_history.append(item_payload)
+
+        if hist.note in ("vote:upvote", "vote:downvote") and tid not in votes_map:
+            vote_val = hist.note.replace("vote:", "")
+            votes_map[tid] = vote_val
+            if vote_val == "upvote":
+                liked_tracks.append(item_payload)
+
+    return {
+        "view_history": view_history[:50],
+        "liked_tracks": liked_tracks[:50],
+        "votes_map": votes_map,
+    }
+
+
+@router.post("/library/view")
+async def record_card_view_history(
+    payload: RecordViewRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Record or bump timestamp when the user clicks a track to view its Linkfire Card."""
+    existing_res = await db.execute(
+        select(UserHistory).where(
+            UserHistory.user_id == current_user.id,
+            UserHistory.track_id == payload.track_id,
+            UserHistory.action == "view_card",
+        )
+    )
+    existing = existing_res.scalars().first()
+    if existing:
+        existing.timestamp = datetime.now(timezone.utc)
+    else:
+        db.add(
+            UserHistory(
+                user_id=current_user.id,
+                track_id=payload.track_id,
+                action="view_card",
+                dwell_seconds=0.0,
+            )
+        )
+    await db.commit()
+    return {"status": "recorded", "track_id": str(payload.track_id)}
+
+
+@router.delete("/library/view")
+async def clear_card_view_history(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Clear the user's Linkfire Card view history."""
+    await db.execute(
+        delete(UserHistory).where(
+            UserHistory.user_id == current_user.id,
+            UserHistory.action == "view_card",
+        )
+    )
+    await db.commit()
+    return {"status": "cleared"}
 
 
 @router.delete("/{platform}/disconnect")
