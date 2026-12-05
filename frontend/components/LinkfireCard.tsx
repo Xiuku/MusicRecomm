@@ -116,6 +116,9 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
       });
       const data = await resp.json();
       if (!resp.ok) {
+        if (resp.status === 401) {
+          onRequestConnectPlatform?.(platformKey);
+        }
         throw new Error(data.detail || "加入播放清單失敗");
       }
       setPlaylistToast(data.message);
@@ -164,6 +167,9 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
       });
       const data = await resp.json();
       if (!resp.ok) {
+        if (resp.status === 401) {
+          onRequestConnectPlatform?.(platformKey);
+        }
         throw new Error(data.detail || "整張專輯加入播放清單失敗");
       }
       setPlaylistToast(data.message);

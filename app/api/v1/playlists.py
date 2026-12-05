@@ -269,28 +269,34 @@ async def one_click_add_to_playlist(
         }
 
     # Live OAuth API execution
-    if platform_norm == "spotify":
-        sid = await resolve_and_cache_spotify_track_id(db, track, access_token)
-        if not sid:
-            raise HTTPException(status_code=400, detail=f"無法解析《{track.title}》的 Spotify Track ID")
-        result = await _add_track_to_spotify_live(
-            access_token=access_token,
-            track=track,
-            spotify_track_id=sid,
-            playlist_id=payload.playlist_id,
-            playlist_name=payload.playlist_name,
-        )
-    else:
-        vid = await resolve_and_cache_youtube_video_id(db, track, access_token)
-        if not vid:
-            raise HTTPException(status_code=400, detail=f"無法解析《{track.title}》的 YouTube Video ID")
-        result = await _add_track_to_youtube_live(
-            access_token=access_token,
-            track=track,
-            youtube_video_id=vid,
-            playlist_id=payload.playlist_id,
-            playlist_name=payload.playlist_name,
-        )
+    try:
+        if platform_norm == "spotify":
+            sid = await resolve_and_cache_spotify_track_id(db, track, access_token)
+            if not sid:
+                raise HTTPException(status_code=400, detail=f"無法解析《{track.title}》的 Spotify Track ID")
+            result = await _add_track_to_spotify_live(
+                access_token=access_token,
+                track=track,
+                spotify_track_id=sid,
+                playlist_id=payload.playlist_id,
+                playlist_name=payload.playlist_name,
+            )
+        else:
+            vid = await resolve_and_cache_youtube_video_id(db, track, access_token)
+            if not vid:
+                raise HTTPException(status_code=400, detail=f"無法解析《{track.title}》的 YouTube Video ID")
+            result = await _add_track_to_youtube_live(
+                access_token=access_token,
+                track=track,
+                youtube_video_id=vid,
+                playlist_id=payload.playlist_id,
+                playlist_name=payload.playlist_name,
+            )
+    except HTTPException as exc:
+        if exc.status_code == 401 and auth_record:
+            auth_record.is_active = False
+            await db.commit()
+        raise
 
     track.crowd_upvotes += 2
     db.add(
@@ -400,7 +406,17 @@ async def _add_track_to_youtube_live(
                     "status": {"privacyStatus": "private"},
                 },
             )
+            if create_resp.status_code == 401:
+                raise HTTPException(
+                    status_code=401,
+                    detail="YouTube Music 授權已失效或已被撤銷，請重新點擊連結授權。",
+                )
             if create_resp.status_code not in (200, 201):
+                if "youtubeSignupRequired" in create_resp.text:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="此 Google 帳號尚未建立 YouTube 頻道，請先登入 YouTube 建立個人頻道後再試。",
+                    )
                 raise HTTPException(
                     status_code=400,
                     detail=f"建立 YouTube Music 播放清單失敗：{create_resp.text}",
@@ -417,6 +433,11 @@ async def _add_track_to_youtube_live(
                 }
             },
         )
+        if add_resp.status_code == 401:
+            raise HTTPException(
+                status_code=401,
+                detail="YouTube Music 授權已失效或已被撤銷，請重新點擊連結授權。",
+            )
         if add_resp.status_code not in (200, 201):
             raise HTTPException(
                 status_code=400,
@@ -695,26 +716,32 @@ async def one_click_add_album_to_playlist(
             detail=f"無法解析專輯《{album_title}》曲目的 {'Spotify Track ID' if platform_norm == 'spotify' else 'YouTube Video ID'}",
         )
 
-    if platform_norm == "spotify":
-        result = await _add_album_to_spotify_live(
-            access_token=access_token,
-            album_id=target_album_id,
-            album_title=album_title,
-            total_album_tracks=len(album_tracks),
-            track_pairs=valid_pairs,
-            playlist_id=payload.playlist_id,
-            playlist_name=payload.playlist_name,
-        )
-    else:
-        result = await _add_album_to_youtube_live(
-            access_token=access_token,
-            album_id=target_album_id,
-            album_title=album_title,
-            total_album_tracks=len(album_tracks),
-            track_pairs=valid_pairs,
-            playlist_id=payload.playlist_id,
-            playlist_name=payload.playlist_name,
-        )
+    try:
+        if platform_norm == "spotify":
+            result = await _add_album_to_spotify_live(
+                access_token=access_token,
+                album_id=target_album_id,
+                album_title=album_title,
+                total_album_tracks=len(album_tracks),
+                track_pairs=valid_pairs,
+                playlist_id=payload.playlist_id,
+                playlist_name=payload.playlist_name,
+            )
+        else:
+            result = await _add_album_to_youtube_live(
+                access_token=access_token,
+                album_id=target_album_id,
+                album_title=album_title,
+                total_album_tracks=len(album_tracks),
+                track_pairs=valid_pairs,
+                playlist_id=payload.playlist_id,
+                playlist_name=payload.playlist_name,
+            )
+    except HTTPException as exc:
+        if exc.status_code == 401 and auth_record:
+            auth_record.is_active = False
+            await db.commit()
+        raise
 
     for t, _ in valid_pairs:
         t.crowd_upvotes += 1
@@ -859,7 +886,17 @@ async def _add_album_to_youtube_live(
                     "status": {"privacyStatus": "private"},
                 },
             )
+            if create_resp.status_code == 401:
+                raise HTTPException(
+                    status_code=401,
+                    detail="YouTube Music 授權已失效或已被撤銷，請重新點擊連結授權。",
+                )
             if create_resp.status_code not in (200, 201):
+                if "youtubeSignupRequired" in create_resp.text:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="此 Google 帳號尚未建立 YouTube 頻道，請先登入 YouTube 建立個人頻道後再試。",
+                    )
                 raise HTTPException(
                     status_code=400,
                     detail=f"建立 YouTube Music 播放清單失敗：{create_resp.text}",
@@ -897,6 +934,11 @@ async def _add_album_to_youtube_live(
                     }
                 },
             )
+            if add_resp.status_code == 401:
+                raise HTTPException(
+                    status_code=401,
+                    detail="YouTube Music 授權已失效或已被撤銷，請重新點擊連結授權。",
+                )
             if add_resp.status_code not in (200, 201):
                 raise HTTPException(
                     status_code=400,

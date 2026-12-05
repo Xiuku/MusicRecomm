@@ -1,5 +1,6 @@
+import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -120,7 +121,11 @@ async def get_me(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Return current authenticated user profile and connected streaming platform statuses."""
+    """
+    Return current authenticated user profile, proactively verify/refresh near-expired
+    platform OAuth tokens (marking revoked/7-day-expired Google tokens inactive automatically),
+    and issue a sliding refreshed JWT token so active local accounts do not silently expire.
+    """
     result = await db.execute(
         select(UserPlatformAuth).where(
             UserPlatformAuth.user_id == current_user.id,
@@ -129,24 +134,45 @@ async def get_me(
     )
     bound_platforms = list(result.scalars().all())
     connections: Dict[str, Any] = {
-        "spotify": {"connected": False, "display_name": None, "updated_at": None},
-        "google": {"connected": False, "display_name": None, "updated_at": None},
+        "spotify": {"connected": False, "display_name": None, "updated_at": None, "expired_message": None},
+        "google": {"connected": False, "display_name": None, "updated_at": None, "expired_message": None},
     }
+
+    now = datetime.now(timezone.utc)
     for auth in bound_platforms:
+        expires_at = auth.token_expires_at
+        if expires_at and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+        if expires_at and expires_at <= now + timedelta(minutes=5):
+            try:
+                auth = await OAuthService.silent_refresh_token(db, auth)
+            except HTTPException as exc:
+                connections[auth.platform] = {
+                    "connected": False,
+                    "display_name": None,
+                    "updated_at": None,
+                    "expired_message": exc.detail,
+                }
+                continue
+
         connections[auth.platform] = {
             "connected": True,
             "platform_user_id": auth.platform_user_id,
             "display_name": auth.platform_display_name,
             "token_expires_at": auth.token_expires_at.isoformat() if auth.token_expires_at else None,
             "updated_at": auth.updated_at.isoformat() if auth.updated_at else None,
+            "expired_message": None,
         }
 
+    refreshed_jwt = create_access_token(subject=str(current_user.id))
     return {
         "user": {
             "id": str(current_user.id),
             "email": current_user.email,
             "username": current_user.username,
         },
+        "access_token": refreshed_jwt,
         "platforms": connections,
     }
 
@@ -172,8 +198,9 @@ async def connect_platform_oauth(
 @router.get("/{platform}/callback")
 async def platform_oauth_callback(
     platform: str,
-    code: str = Query(..., description="OAuth 2.0 authorization code"),
-    state: str = Query(..., description="Encrypted user_id state"),
+    code: Optional[str] = Query(default=None, description="OAuth 2.0 authorization code"),
+    state: Optional[str] = Query(default=None, description="Encrypted user_id state"),
+    error: Optional[str] = Query(default=None, description="OAuth error code if denied"),
     format: Optional[str] = Query(default="html", description="'html' for popup close or 'json' for API test"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -182,6 +209,66 @@ async def platform_oauth_callback(
     Exchanges code for access & refresh tokens, encrypts and saves them into `UserPlatformAuth`.
     """
     platform_norm = platform.lower()
+    if error or not code or not state:
+        err_msg = (
+            "Google 拒絕授權（access_denied）：若您的 Google Cloud OAuth 處於「測試階段（Testing）」，請確認已將此 Google 信箱加入 Google Cloud Console 的「Test users（測試使用者）」白名單，或於授權畫面勾選允許 YouTube 權限。"
+            if error == "access_denied"
+            else f"授權未完成或已取消（{error or '缺少授權碼'}）。"
+        )
+        if format == "json":
+            raise HTTPException(status_code=400, detail=err_msg)
+        err_payload_json = json.dumps(
+            {"type": "CROWDSONIC_OAUTH_ERROR", "platform": platform_norm, "message": err_msg}
+        )
+        error_html = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="utf-8" />
+            <title>授權未完成 · CrowdSonic</title>
+            <style>
+                body {{
+                    background: #090A0F; color: #F3F4F6;
+                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                    display: flex; align-items: center; justify-content: center;
+                    height: 100vh; margin: 0; padding: 20px; box-sizing: border-box;
+                }}
+                .card {{
+                    max-width: 420px; background: #121521;
+                    border: 1px solid rgba(244,63,94,0.35); border-radius: 16px;
+                    padding: 28px; text-align: center;
+                }}
+                .badge {{
+                    display: inline-block; background: rgba(244,63,94,0.15);
+                    color: #FDA4AF; padding: 6px 14px; border-radius: 9999px;
+                    font-size: 13px; font-weight: 600; margin-bottom: 12px;
+                }}
+                button {{
+                    margin-top: 16px; background: rgba(255,255,255,0.1);
+                    color: #fff; border: 1px solid rgba(255,255,255,0.2);
+                    border-radius: 10px; padding: 8px 18px; cursor: pointer;
+                }}
+            </style>
+        </head>
+        <body>
+            <div class="card">
+                <div class="badge">授權未完成</div>
+                <p style="font-size: 13px; line-height: 1.6; color: #E2E8F0;">{err_msg}</p>
+                <button onclick="window.close()">關閉視窗</button>
+            </div>
+            <script>
+                (function() {{
+                    const payload = {err_payload_json};
+                    if (window.opener) {{
+                        window.opener.postMessage(payload, "*");
+                    }}
+                }})();
+            </script>
+        </body>
+        </html>
+        """
+        return HTMLResponse(content=error_html, status_code=400)
+
     auth_record = await OAuthService.exchange_code_and_bind(
         db=db,
         platform=platform_norm,

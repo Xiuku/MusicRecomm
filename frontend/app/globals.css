@@ -2,6 +2,20 @@
 @tailwind components;
 @tailwind utilities;
 
+/* 全域隱藏滾動條外觀，完整保留滑鼠滾輪、觸控板與觸控捲動功能 */
+*,
+*::before,
+*::after {
+  -ms-overflow-style: none; /* IE /舊版 Edge */
+  scrollbar-width: none; /* Firefox */
+}
+
+*::-webkit-scrollbar {
+  display: none; /* Chrome / Edge / Safari / Opera */
+  width: 0;
+  height: 0;
+}
+
 body {
   background-color: #07090e;
   color: #f8fafc;

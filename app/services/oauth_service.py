@@ -22,6 +22,7 @@ SPOTIFY_PROFILE_URL = "https://api.spotify.com/v1/me"
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_PROFILE_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
+YOUTUBE_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
 
 
 class OAuthService:
@@ -116,6 +117,7 @@ class OAuthService:
                 "scope": settings.GOOGLE_SCOPES,
                 "state": state,
                 "access_type": "offline",
+                "include_granted_scopes": "true",
                 "prompt": "consent",
             }
             return {
@@ -244,9 +246,12 @@ class OAuthService:
         """Silently refresh an expired Spotify or Google OAuth access token using stored `refresh_token`."""
         plain_refresh = decrypt_token(auth_record.refresh_token)
         if not plain_refresh:
+            auth_record.is_active = False
+            await db.commit()
+            platform_label = "Spotify" if auth_record.platform == "spotify" else "YouTube Music"
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Refresh token missing for {auth_record.platform}. Please reconnect.",
+                detail=f"{platform_label} 缺少更新權杖（Refresh Token），請重新點擊連結授權。",
             )
 
         if plain_refresh.startswith("sandbox_"):
@@ -284,9 +289,18 @@ class OAuthService:
                 raise HTTPException(status_code=400, detail="Unsupported platform for refresh")
 
             if resp.status_code != 200:
+                # Automatically mark dead/revoked/expired-7-day OAuth binding inactive
+                # so `/auth/me` immediately reflects disconnected state and lets the user re-bind!
+                if resp.status_code in (400, 401):
+                    auth_record.is_active = False
+                    await db.commit()
+                platform_label = "Spotify" if auth_record.platform == "spotify" else "YouTube Music"
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail=f"Silent token refresh failed for {auth_record.platform}: {resp.text}",
+                    detail=(
+                        f"{platform_label} 授權已過期或已被撤銷（Google 測試模式授權每 7 天需重新驗證），"
+                        "請重新點擊連結授權。"
+                    ),
                 )
 
             data = resp.json()
@@ -333,9 +347,30 @@ class OAuthService:
 
     @staticmethod
     async def _fetch_platform_profile(platform: str, access_token: str) -> Dict[str, Any]:
-        url = SPOTIFY_PROFILE_URL if platform == "spotify" else GOOGLE_PROFILE_URL
+        headers = {"Authorization": f"Bearer {access_token}"}
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(url, headers={"Authorization": f"Bearer {access_token}"})
+            if platform == "google":
+                # Query YouTube Data API v3 channel info directly (matches `auth/youtube` scope)
+                yt_resp = await client.get(
+                    YOUTUBE_CHANNELS_URL,
+                    headers=headers,
+                    params={"part": "snippet", "mine": "true"},
+                )
+                if yt_resp.status_code == 200:
+                    items = yt_resp.json().get("items") or []
+                    if items:
+                        ch = items[0]
+                        title = ((ch.get("snippet") or {}).get("title") or "").strip()
+                        return {
+                            "id": ch.get("id") or "youtube_channel",
+                            "display_name": title or "YouTube 已授權頻道",
+                        }
+                resp = await client.get(GOOGLE_PROFILE_URL, headers=headers)
+                if resp.status_code == 200:
+                    return resp.json()
+                return {"id": "youtube_user", "display_name": "YouTube 已授權帳號"}
+
+            resp = await client.get(SPOTIFY_PROFILE_URL, headers=headers)
             if resp.status_code != 200:
                 return {"id": "unknown", "display_name": f"{platform.title()} User"}
             return resp.json()
