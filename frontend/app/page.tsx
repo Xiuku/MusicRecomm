@@ -54,6 +54,26 @@ interface ProgressiveRecommendationItem {
   llm_crowd_rationale: string;
 }
 
+interface StyleTagItem {
+  tag: string;
+  subtitle: string;
+  category: string;
+  field: string;
+  value: string;
+  track_count: number;
+  artist_count: number;
+}
+
+interface StyleArtistItem {
+  artist_id: string;
+  artist_name: string;
+  top_album_id: string;
+  top_album_title: string;
+  top_album_cover_url?: string | null;
+  total_views: number;
+  track_count: number;
+}
+
 const translateBadge = (badge?: string) => {
   if (!badge) return "官方正版音源";
   if (badge === "Canonical Studio Master") return "官方正版母帶";
@@ -100,10 +120,16 @@ export default function CrowdSonicSingleScreenApp() {
     google: { connected: boolean; display_name: string | null; expired_message?: string | null };
   }>(EMPTY_PLATFORM_STATUS);
 
-  // 1. 搜尋畫面狀態
+  // 1. 搜尋畫面與 #標籤玻璃框瀏覽狀態
   const [searchQuery, setSearchQuery] = useState("");
   const [includeUnverified, setIncludeUnverified] = useState(false);
   const [disambiguatedList, setDisambiguatedList] = useState<DisambiguatedTrack[]>([]);
+  const [isBrowseOpen, setIsBrowseOpen] = useState(false);
+  const [styleTags, setStyleTags] = useState<StyleTagItem[]>([]);
+  const [selectedBrowseTag, setSelectedBrowseTag] = useState<StyleTagItem | null>(null);
+  const [selectedBrowseArtistId, setSelectedBrowseArtistId] = useState<string | null>(null);
+  const [browseArtists, setBrowseArtists] = useState<StyleArtistItem[]>([]);
+  const [browseLoading, setBrowseLoading] = useState(false);
 
   // 單邊互斥 Up / Down 投票紀錄
   const [userVotes, setUserVotes] = useState<Record<string, "upvote" | "downvote">>({});
@@ -432,6 +458,51 @@ export default function CrowdSonicSingleScreenApp() {
     }
   };
 
+  const fetchStyleTags = useCallback(async () => {
+    try {
+      const resp = await fetch(`${API_BASE_URL}/search/tags`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      setStyleTags(data.tags || []);
+    } catch (err) {
+      console.error("無法載入風格標籤清單:", err);
+    }
+  }, []);
+
+  const handleToggleBrowse = () => {
+    setIsBrowseOpen((prev) => {
+      const next = !prev;
+      if (next && styleTags.length === 0) {
+        fetchStyleTags();
+      }
+      return next;
+    });
+  };
+
+  const handleSelectStyleTag = async (tagItem: StyleTagItem) => {
+    setSelectedBrowseTag(tagItem);
+    setBrowseLoading(true);
+    setBrowseArtists([]);
+    try {
+      const params = new URLSearchParams({ tag: tagItem.tag, limit: "48" });
+      const resp = await fetch(`${API_BASE_URL}/search/tags/artists?${params.toString()}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      setBrowseArtists(data.artists || []);
+    } catch (err) {
+      console.error("無法載入該曲風歌手列表:", err);
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  const handleSelectStyleArtist = (artist: StyleArtistItem) => {
+    const tagPrefix = selectedBrowseTag ? `${selectedBrowseTag.tag} ` : "";
+    setSelectedBrowseArtistId(artist.artist_id);
+    setSearchQuery(`${tagPrefix}${artist.artist_name}`);
+    setIsBrowseOpen(false);
+  };
+
   const fetchDisambiguation = useCallback(async () => {
     try {
       const params = new URLSearchParams({
@@ -439,6 +510,9 @@ export default function CrowdSonicSingleScreenApp() {
         include_unverified: String(includeUnverified),
         limit: "60",
       });
+      if (selectedBrowseArtistId) {
+        params.set("artist_id", selectedBrowseArtistId);
+      }
       const resp = await fetch(`${API_BASE_URL}/search/disambiguate?${params.toString()}`);
       if (!resp.ok) return;
       const data = await resp.json();
@@ -450,7 +524,7 @@ export default function CrowdSonicSingleScreenApp() {
     } catch (err) {
       console.error("搜尋曲目失敗:", err);
     }
-  }, [searchQuery, includeUnverified, selectedTrackId]);
+  }, [searchQuery, selectedBrowseArtistId, includeUnverified, selectedTrackId]);
 
   // 關鍵效能修正：將「音樂 Card 載入」與「背景推薦清單計算」徹底解耦！
   // 音樂 Card 命中快取時 0ms 瞬開，未命中時僅需單一輕量 API (<30ms) 即可立刻渲染，絕不被推薦引擎或 LLM 拖慢！
@@ -514,6 +588,10 @@ export default function CrowdSonicSingleScreenApp() {
     refreshProfileConnections();
     fetchUserLibrary();
   }, [refreshProfileConnections, fetchUserLibrary]);
+
+  useEffect(() => {
+    fetchStyleTags();
+  }, [fetchStyleTags]);
 
   useEffect(() => {
     fetchDisambiguation();
@@ -813,121 +891,325 @@ export default function CrowdSonicSingleScreenApp() {
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="輸入歌曲名稱、藝人或專輯..."
-                  className="w-full rounded-2xl border border-white/15 bg-slate-900/90 px-5 py-4 pr-24 text-sm text-white placeholder-slate-500 shadow-2xl focus:border-emerald-400 focus:outline-none"
+                  onChange={(e) => {
+                    setSelectedBrowseArtistId(null);
+                    setSearchQuery(e.target.value);
+                    if (isBrowseOpen) {
+                      setIsBrowseOpen(false);
+                    }
+                  }}
+                  placeholder="輸入歌曲名稱、藝人、專輯或 #標籤（如 #K-Pop、#中文老歌）..."
+                  className="w-full rounded-2xl border border-white/15 bg-slate-900/90 px-5 py-4 pr-36 text-sm text-white placeholder-slate-500 shadow-2xl focus:border-emerald-400 focus:outline-none"
                 />
-                {searchQuery && (
+
+                <div className="absolute right-2.5 flex items-center gap-1.5">
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedBrowseArtistId(null);
+                        setSearchQuery("");
+                      }}
+                      className="rounded-xl bg-white/10 hover:bg-white/20 px-2.5 py-2 text-xs text-slate-200 transition"
+                    >
+                      清除
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    onClick={() => setSearchQuery("")}
-                    className="absolute right-3 rounded-xl bg-white/10 hover:bg-white/20 px-3 py-1.5 text-xs text-slate-200 transition"
+                    onClick={handleToggleBrowse}
+                    className={`rounded-xl px-3.5 py-2 text-xs font-bold border backdrop-blur-md transition ${
+                      isBrowseOpen
+                        ? "bg-emerald-400 text-slate-950 border-emerald-300 shadow-lg shadow-emerald-500/25"
+                        : "bg-white/10 hover:bg-emerald-500/25 text-emerald-300 border-white/20 hover:border-emerald-400/50"
+                    }`}
                   >
-                    清除
+                    瀏覽
                   </button>
-                )}
+                </div>
               </div>
 
-              <div className="mt-3 flex items-center justify-between px-1 text-xs text-slate-400">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={includeUnverified}
-                    onChange={(e) => setIncludeUnverified(e.target.checked)}
-                    className="rounded border-white/20 bg-slate-900 text-emerald-500"
-                  />
-                  <span>同時顯示翻唱 / 倍速 / 伴奏等其他版本</span>
-                </label>
-                <span>共找到 {disambiguatedList.length} 首音源</span>
-              </div>
+              {!isBrowseOpen && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-400">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeUnverified}
+                      onChange={(e) => setIncludeUnverified(e.target.checked)}
+                      className="rounded border-white/20 bg-slate-900 text-emerald-500"
+                    />
+                    <span>同時顯示翻唱 / 倍速 / 伴奏等其他版本</span>
+                  </label>
+
+                  <div className="flex items-center gap-2.5">
+                    {selectedBrowseTag && searchQuery.includes(selectedBrowseTag.tag) && (
+                      <button
+                        type="button"
+                        onClick={() => setIsBrowseOpen(true)}
+                        className="rounded-full border border-white/20 bg-white/[0.08] hover:bg-white/[0.15] backdrop-blur-md px-3 py-1 text-[11px] font-semibold text-emerald-300 transition"
+                      >
+                        ← 返回「{selectedBrowseTag.tag}」歌手列表
+                      </button>
+                    )}
+                    <span>共找到 {disambiguatedList.length} 首音源</span>
+                  </div>
+                </div>
+              )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pb-12">
-              {disambiguatedList.map((item, idx) => {
-                const currentVote = userVotes[item.track_id] || null;
-                const isUpvoted = currentVote === "upvote";
-                const isDownvoted = currentVote === "downvote";
-
-                return (
-                  <div
-                    key={item.track_id}
-                    onMouseEnter={() => prefetchTrackCard(item.track_id)}
-                    onClick={() => handleSelectTrackToLinkfire(item.track_id, item)}
-                    className="group cursor-pointer rounded-2xl border border-white/10 bg-slate-900/60 hover:bg-slate-900/95 hover:border-emerald-400/50 p-3.5 transition duration-200 shadow-lg flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="relative h-40 w-full overflow-hidden rounded-xl bg-slate-800 mb-3">
-                        {item.cover_url ? (
-                          <img
-                            src={item.cover_url}
-                            alt={item.title}
-                            className="h-full w-full object-cover group-hover:scale-105 transition duration-500"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center text-3xl">
-                            🎵
-                          </div>
-                        )}
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
-                        <span
-                          className={`absolute top-2.5 left-2.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold backdrop-blur-md ${item.trust_metrics.is_official_release
-                            ? "bg-emerald-500/25 text-emerald-200 border border-emerald-400/30"
-                            : "bg-amber-500/25 text-amber-200 border border-amber-400/30"
-                            }`}
-                        >
-                          {idx === 0 && searchQuery.trim() !== ""
-                            ? "★ 首選正版音源"
-                            : translateBadge(item.trust_metrics.trust_badge)}
-                        </span>
+            {/* 玻璃框 #標籤與曲風歌手瀏覽區 */}
+            {isBrowseOpen ? (
+              <div className="pb-12">
+                {!selectedBrowseTag ? (
+                  <div className="rounded-3xl border border-white/15 bg-white/[0.04] backdrop-blur-2xl p-5 sm:p-6 shadow-[0_20px_60px_rgba(0,0,0,0.5)]">
+                    <div className="flex items-center justify-between gap-3 mb-4">
+                      <div>
+                        <h2 className="text-base sm:text-lg font-bold text-white tracking-tight">
+                          挑選想聽的 #音樂風格標籤
+                        </h2>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          點選任一 #標籤玻璃框，即可探索該風格的代表歌手與最高瀏覽量專輯
+                        </p>
                       </div>
-
-                      <h3 className="text-sm font-bold text-white group-hover:text-emerald-300 transition line-clamp-1">
-                        {item.title}
-                      </h3>
-                      <p className="text-xs text-slate-400 mt-0.5 line-clamp-1">
-                        {item.artist_name} · {item.album_title}
-                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setIsBrowseOpen(false)}
+                        className="shrink-0 rounded-xl border border-white/15 bg-white/5 hover:bg-white/15 px-3 py-1.5 text-xs text-slate-300 transition"
+                      >
+                        返回音源列表
+                      </button>
                     </div>
 
-                    <div className="mt-3 pt-2.5 border-t border-white/5 flex items-center justify-between">
-                      <span className="rounded-md bg-white/5 px-2 py-0.5 text-[11px] text-slate-300">
-                        {item.subgenre || item.genre}
-                      </span>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
+                      {styleTags.map((tagItem) => (
+                        <button
+                          key={tagItem.tag}
+                          type="button"
+                          onClick={() => handleSelectStyleTag(tagItem)}
+                          className="group text-left rounded-2xl border border-white/20 bg-white/[0.07] hover:bg-white/[0.14] hover:border-emerald-300/60 backdrop-blur-xl p-4 shadow-[0_8px_30px_rgba(0,0,0,0.35)] transition duration-200 flex flex-col justify-between"
+                        >
+                          <div>
+                            <span
+                              className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold border mb-2 ${
+                                tagItem.category === "主曲風"
+                                  ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/35"
+                                  : "bg-white/10 text-slate-200 border-white/15"
+                              }`}
+                            >
+                              {tagItem.category}
+                            </span>
+                            <div className="text-base font-bold text-white group-hover:text-emerald-300 transition truncate">
+                              {tagItem.tag}
+                            </div>
+                            <div className="text-[11px] text-slate-300/80 truncate mt-0.5">
+                              {tagItem.subtitle}
+                            </div>
+                          </div>
 
-                      <div
-                        className="flex items-center gap-1"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          disabled={votingTrackId === item.track_id}
-                          onClick={() => handleCrowdVote(item.track_id, "upvote")}
-                          title={isUpvoted ? "再次點擊可取消推薦" : "推薦此音源"}
-                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isUpvoted
-                              ? "bg-emerald-400 text-slate-950 border-emerald-300 hover:bg-emerald-300"
-                              : "bg-white/5 hover:bg-emerald-500/20 text-slate-300 border-white/10"
-                            }`}
-                        >
-                          ▲
+                          <div className="mt-3 pt-2 border-t border-white/10 flex items-center justify-between text-[11px] text-slate-400">
+                            <span>{tagItem.artist_count} 位歌手</span>
+                            <span>{tagItem.track_count} 首</span>
+                          </div>
                         </button>
-                        <button
-                          type="button"
-                          disabled={votingTrackId === item.track_id}
-                          onClick={() => handleCrowdVote(item.track_id, "downvote")}
-                          title={isDownvoted ? "再次點擊可取消不喜歡" : "回報非官方或錯誤音源"}
-                          className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isDownvoted
-                              ? "bg-rose-500 text-white border-rose-400 hover:bg-rose-400"
-                              : "bg-white/5 hover:bg-rose-500/20 text-slate-400 border-white/10"
-                            }`}
-                        >
-                          ▼
-                        </button>
-                      </div>
+                      ))}
                     </div>
                   </div>
-                );
-              })}
-            </div>
+                ) : (
+                  <div className="rounded-3xl border border-white/15 bg-white/[0.04] backdrop-blur-2xl p-5 sm:p-6 shadow-[0_20px_60px_rgba(0,0,0,0.5)]">
+                    <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedBrowseTag(null);
+                            setBrowseArtists([]);
+                          }}
+                          className="rounded-xl border border-white/20 bg-white/10 hover:bg-white/20 backdrop-blur-md px-3 py-1.5 text-xs font-semibold text-white transition"
+                        >
+                          ← 返回 #標籤列表
+                        </button>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h2 className="text-base sm:text-lg font-bold text-emerald-300">
+                              {selectedBrowseTag.tag}
+                            </h2>
+                            <span className="text-xs text-slate-400">
+                              {selectedBrowseTag.subtitle}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            點選歌手玻璃框即可檢視該歌手於此風格的所有收錄曲目（封面為該歌手最高瀏覽量代表專輯）
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedBrowseArtistId(null);
+                          setSearchQuery(selectedBrowseTag.tag);
+                          setIsBrowseOpen(false);
+                        }}
+                        className="rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3.5 py-1.5 text-xs font-semibold text-emerald-300 transition"
+                      >
+                        查看此風格全部曲目 →
+                      </button>
+                    </div>
+
+                    {browseLoading ? (
+                      <div className="rounded-2xl border border-white/15 bg-white/[0.05] backdrop-blur-xl p-10 text-center text-xs text-slate-300">
+                        正在載入「{selectedBrowseTag.tag}」歌手與代表專輯封面...
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                        {browseArtists.map((art) => (
+                          <div
+                            key={art.artist_id}
+                            onClick={() => handleSelectStyleArtist(art)}
+                            className="group cursor-pointer rounded-2xl border border-white/20 bg-white/[0.07] hover:bg-white/[0.14] hover:border-emerald-300/60 backdrop-blur-2xl p-3.5 shadow-[0_12px_36px_rgba(0,0,0,0.45)] transition duration-200 flex flex-col justify-between"
+                          >
+                            <div>
+                              <div className="relative aspect-square w-full overflow-hidden rounded-xl border border-white/15 bg-slate-900/80 mb-3 shadow-lg">
+                                {art.top_album_cover_url ? (
+                                  <img
+                                    src={art.top_album_cover_url}
+                                    alt={`${art.artist_name} - ${art.top_album_title}`}
+                                    className="h-full w-full object-cover group-hover:scale-105 transition duration-500"
+                                  />
+                                ) : (
+                                  <div className="flex h-full w-full items-center justify-center text-3xl text-slate-500">
+                                    🎵
+                                  </div>
+                                )}
+                                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-2.5 pt-6 pb-2">
+                                  <div className="text-[10px] text-emerald-300 font-medium truncate">
+                                    熱門代表專輯
+                                  </div>
+                                  <div className="text-[11px] text-white font-semibold truncate">
+                                    {art.top_album_title}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <h3 className="text-sm font-bold text-white group-hover:text-emerald-300 transition truncate">
+                                {art.artist_name}
+                              </h3>
+                            </div>
+
+                            <div className="mt-2.5 pt-2 border-t border-white/10 flex items-center justify-between text-[11px] text-slate-300/80">
+                              <span>收錄 {art.track_count} 首</span>
+                              <span className="text-emerald-300 font-semibold group-hover:translate-x-0.5 transition">
+                                探索歌曲 →
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pb-12">
+                {disambiguatedList.map((item, idx) => {
+                  const currentVote = userVotes[item.track_id] || null;
+                  const isUpvoted = currentVote === "upvote";
+                  const isDownvoted = currentVote === "downvote";
+
+                  return (
+                    <div
+                      key={item.track_id}
+                      onMouseEnter={() => prefetchTrackCard(item.track_id)}
+                      onClick={() => handleSelectTrackToLinkfire(item.track_id, item)}
+                      className="group cursor-pointer rounded-2xl border border-white/10 bg-slate-900/60 hover:bg-slate-900/95 hover:border-emerald-400/50 p-3.5 transition duration-200 shadow-lg flex flex-col justify-between"
+                    >
+                      <div>
+                        <div className="relative h-40 w-full overflow-hidden rounded-xl bg-slate-800 mb-3">
+                          {item.cover_url ? (
+                            <img
+                              src={item.cover_url}
+                              alt={item.title}
+                              className="h-full w-full object-cover group-hover:scale-105 transition duration-500"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-3xl">
+                              🎵
+                            </div>
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
+                          <span
+                            className={`absolute top-2.5 left-2.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold backdrop-blur-md ${
+                              item.trust_metrics.is_official_release
+                                ? "bg-emerald-500/25 text-emerald-200 border border-emerald-400/30"
+                                : "bg-amber-500/25 text-amber-200 border border-amber-400/30"
+                            }`}
+                          >
+                            {idx === 0 && searchQuery.trim() !== ""
+                              ? "★ 首選正版音源"
+                              : translateBadge(item.trust_metrics.trust_badge)}
+                          </span>
+                        </div>
+
+                        <h3 className="text-sm font-bold text-white group-hover:text-emerald-300 transition line-clamp-1">
+                          {item.title}
+                        </h3>
+                        <p className="text-xs text-slate-400 mt-0.5 line-clamp-1">
+                          {item.artist_name} · {item.album_title}
+                        </p>
+                      </div>
+
+                      <div className="mt-3 pt-2.5 border-t border-white/5 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedBrowseArtistId(null);
+                            setSearchQuery(`#${item.subgenre || item.genre}`);
+                          }}
+                          title="點擊依此 #標籤篩選"
+                          className="truncate rounded-md bg-white/5 hover:bg-emerald-500/20 hover:text-emerald-300 px-2 py-0.5 text-[11px] text-slate-300 transition"
+                        >
+                          #{item.subgenre || item.genre}
+                        </button>
+
+                        <div
+                          className="shrink-0 flex items-center gap-1"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            disabled={votingTrackId === item.track_id}
+                            onClick={() => handleCrowdVote(item.track_id, "upvote")}
+                            title={isUpvoted ? "再次點擊可取消推薦" : "推薦此音源"}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${
+                              isUpvoted
+                                ? "bg-emerald-400 text-slate-950 border-emerald-300 hover:bg-emerald-300"
+                                : "bg-white/5 hover:bg-emerald-500/20 text-slate-300 border-white/10"
+                            }`}
+                          >
+                            ▲
+                          </button>
+                          <button
+                            type="button"
+                            disabled={votingTrackId === item.track_id}
+                            onClick={() => handleCrowdVote(item.track_id, "downvote")}
+                            title={isDownvoted ? "再次點擊可取消不喜歡" : "回報非官方或錯誤音源"}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${
+                              isDownvoted
+                                ? "bg-rose-500 text-white border-rose-400 hover:bg-rose-400"
+                                : "bg-white/5 hover:bg-rose-500/20 text-slate-400 border-white/10"
+                            }`}
+                          >
+                            ▼
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </main>
       )}

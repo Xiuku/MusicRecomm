@@ -165,7 +165,7 @@ async def resolve_and_cache_spotify_track_id(
             resp = await client.get(
                 "https://api.spotify.com/v1/search",
                 headers={"Authorization": f"Bearer {access_token}"},
-                params={"q": q, "type": "track", "limit": 1, "market": "JP"},
+                params={"q": q, "type": "track", "limit": 1},
             )
             if resp.status_code == 200:
                 items = (resp.json().get("tracks") or {}).get("items") or []
@@ -545,7 +545,7 @@ async def _resolve_album_tracks_platform_ids(
                         resp = await client.get(
                             "https://api.spotify.com/v1/search",
                             headers={"Authorization": f"Bearer {access_token}"},
-                            params={"q": q, "type": "track", "limit": 1, "market": "JP"},
+                            params={"q": q, "type": "track", "limit": 1},
                         )
                         if resp.status_code == 200:
                             items = (resp.json().get("tracks") or {}).get("items") or []

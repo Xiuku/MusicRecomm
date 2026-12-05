@@ -2,14 +2,96 @@ import asyncio
 import math
 import re
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.base import AsyncSessionLocal
 from app.models.track import Album, Artist, Track
+
+# Canonical #Hashtag catalog mapping user-friendly Chinese/English #tags to DB (field, exact_value)
+STYLE_TAG_CATALOG: List[Dict[str, str]] = [
+    # 4 Major Genre Tags
+    {"tag": "#J-Pop", "subtitle": "日語流行音樂", "category": "主曲風", "field": "genre", "value": "J-Pop"},
+    {"tag": "#K-Pop", "subtitle": "韓國流行音樂", "category": "主曲風", "field": "genre", "value": "K-Pop"},
+    {"tag": "#歐美流行", "subtitle": "Western Pop", "category": "主曲風", "field": "genre", "value": "Western Pop"},
+    {"tag": "#中文老歌", "subtitle": "70–00年代經典金曲", "category": "主曲風", "field": "genre", "value": "Chinese Classic"},
+    # 12 Detailed Style / Subgenre Tags
+    {"tag": "#日系主流流行", "subtitle": "J-Pop Mainstream", "category": "細分風格", "field": "subgenre", "value": "J-Pop Mainstream"},
+    {"tag": "#動漫與Vocaloid", "subtitle": "Anime / Vocaloid J-Pop", "category": "細分風格", "field": "subgenre", "value": "Anime / Vocaloid J-Pop"},
+    {"tag": "#日系搖滾樂團", "subtitle": "J-Rock / Band Pop", "category": "細分風格", "field": "subgenre", "value": "J-Rock / Band Pop"},
+    {"tag": "#韓系偶像舞曲", "subtitle": "K-Pop Idol / Dance", "category": "細分風格", "field": "subgenre", "value": "K-Pop Idol / Dance"},
+    {"tag": "#韓劇OST與抒情", "subtitle": "K-Ballad / Band / OST", "category": "細分風格", "field": "subgenre", "value": "K-Ballad / Band / OST"},
+    {"tag": "#韓系R&B與嘻哈", "subtitle": "K-R&B / Hip-Hop", "category": "細分風格", "field": "subgenre", "value": "K-R&B / Hip-Hop"},
+    {"tag": "#粵語黃金經典", "subtitle": "Cantopop Golden Era", "category": "細分風格", "field": "subgenre", "value": "Cantopop Golden Era"},
+    {"tag": "#華語經典老歌", "subtitle": "Mandopop Classic", "category": "細分風格", "field": "subgenre", "value": "Mandopop Classic"},
+    {"tag": "#台語與民歌經典", "subtitle": "Taiwanese / Folk Classic", "category": "細分風格", "field": "subgenre", "value": "Taiwanese / Folk Classic"},
+    {"tag": "#歐美主流流行", "subtitle": "Mainstream Western Pop", "category": "細分風格", "field": "subgenre", "value": "Mainstream Western Pop"},
+    {"tag": "#歐美舞曲合成器", "subtitle": "Dance / Synth Pop", "category": "細分風格", "field": "subgenre", "value": "Dance / Synth Pop"},
+    {"tag": "#歐美流行搖滾", "subtitle": "Alt / Pop Rock", "category": "細分風格", "field": "subgenre", "value": "Alt / Pop Rock"},
+]
+
+TAG_LOOKUP_MAP: Dict[str, Tuple[str, str]] = {}
+for _entry in STYLE_TAG_CATALOG:
+    _clean_tag = _entry["tag"].lstrip("#").strip().lower()
+    _clean_val = _entry["value"].strip().lower()
+    _clean_sub = _entry["subtitle"].strip().lower()
+    TAG_LOOKUP_MAP[_clean_tag] = (_entry["field"], _entry["value"])
+    TAG_LOOKUP_MAP[_clean_val] = (_entry["field"], _entry["value"])
+    TAG_LOOKUP_MAP[_clean_sub] = (_entry["field"], _entry["value"])
+
+# Additional convenient shorthand hashtag aliases
+TAG_LOOKUP_MAP.update(
+    {
+        "jpop": ("genre", "J-Pop"),
+        "日文": ("genre", "J-Pop"),
+        "日語": ("genre", "J-Pop"),
+        "kpop": ("genre", "K-Pop"),
+        "韓文": ("genre", "K-Pop"),
+        "韓語": ("genre", "K-Pop"),
+        "western": ("genre", "Western Pop"),
+        "歐美": ("genre", "Western Pop"),
+        "老歌": ("genre", "Chinese Classic"),
+        "華語": ("subgenre", "Mandopop Classic"),
+        "粵語": ("subgenre", "Cantopop Golden Era"),
+        "台語": ("subgenre", "Taiwanese / Folk Classic"),
+        "anime": ("subgenre", "Anime / Vocaloid J-Pop"),
+        "動漫": ("subgenre", "Anime / Vocaloid J-Pop"),
+        "vocaloid": ("subgenre", "Anime / Vocaloid J-Pop"),
+        "jrock": ("subgenre", "J-Rock / Band Pop"),
+        "cantopop": ("subgenre", "Cantopop Golden Era"),
+        "mandopop": ("subgenre", "Mandopop Classic"),
+    }
+)
+
+
+def parse_hashtags_and_text(raw_query: str) -> Tuple[List[str], str]:
+    """
+    Extract `#tag` tokens (supporting spaces inside known tags or single-token `#tags`)
+    and return `(tag_tokens, remaining_free_text)`.
+    """
+    if not raw_query or "#" not in raw_query:
+        return [], (raw_query or "").strip()
+
+    # Check longest known multi-word tags first (e.g. `#Western Pop`, `#Cantopop Golden Era`)
+    working = raw_query
+    extracted_tags: List[str] = []
+    known_sorted = sorted(TAG_LOOKUP_MAP.keys(), key=len, reverse=True)
+    for k in known_sorted:
+        if " " in k:
+            pattern = re.compile(r"#" + re.escape(k) + r"(?=\s|$|#)", re.IGNORECASE)
+            if pattern.search(working):
+                extracted_tags.append(k)
+                working = pattern.sub(" ", working)
+
+    # Extract standard single-token `#tags`
+    for match in re.finditer(r"#([^\s#]+)", working):
+        extracted_tags.append(match.group(1).strip())
+    remaining = re.sub(r"#[^\s#]+", " ", working)
+    remaining = re.sub(r"\s+", " ", remaining).strip()
+    return extracted_tags, remaining
 
 # Exact specification noise patterns (-40 penalty) + extended bootleg patterns
 SPEC_NOISE_PATTERNS = ["cover", "remix", "playlist", "reaction", "karaoke"]
@@ -159,7 +241,55 @@ class DisambiguationService:
         }
 
     @staticmethod
-    async def _query_spotify_candidates(search_term: str, limit: int) -> List[Track]:
+    def _apply_tag_and_text_filters(
+        stmt,
+        tag_tokens: List[str],
+        search_term: str,
+        artist_id: Optional[uuid.UUID] = None,
+    ):
+        if artist_id is not None:
+            stmt = stmt.where(Track.artist_id == artist_id)
+
+        for raw_tag in tag_tokens:
+            mapped = TAG_LOOKUP_MAP.get(raw_tag.strip().lower())
+            if mapped:
+                field_name, exact_val = mapped
+                if field_name == "genre":
+                    stmt = stmt.where(Track.genre == exact_val)
+                else:
+                    stmt = stmt.where(Track.subgenre == exact_val)
+            else:
+                like_pat = f"%{raw_tag.strip()}%"
+                stmt = stmt.where(
+                    or_(
+                        Track.genre.ilike(like_pat),
+                        Track.subgenre.ilike(like_pat),
+                        Artist.name.ilike(like_pat),
+                        Album.title.ilike(like_pat),
+                    )
+                )
+
+        if search_term and artist_id is None:
+            stmt = stmt.where(
+                or_(
+                    Track.title.ilike(search_term),
+                    Artist.name.ilike(search_term),
+                    Album.title.ilike(search_term),
+                    Track.genre.ilike(search_term),
+                    Track.subgenre.ilike(search_term),
+                    Track.version_tag.ilike(search_term),
+                )
+            )
+        return stmt
+
+    @classmethod
+    async def _query_spotify_candidates(
+        cls,
+        tag_tokens: List[str],
+        search_term: str,
+        limit: int,
+        artist_id: Optional[uuid.UUID] = None,
+    ) -> List[Track]:
         async with AsyncSessionLocal() as session:
             stmt = (
                 select(Track)
@@ -168,20 +298,19 @@ class DisambiguationService:
                 .options(selectinload(Track.artist), selectinload(Track.album))
                 .where(Track.spotify_id.is_not(None))
             )
-            if search_term:
-                stmt = stmt.where(
-                    or_(
-                        Track.title.ilike(search_term),
-                        Artist.name.ilike(search_term),
-                        Album.title.ilike(search_term),
-                        Track.genre.ilike(search_term),
-                    )
-                )
-            res = await session.execute(stmt.limit(limit))
+            stmt = cls._apply_tag_and_text_filters(stmt, tag_tokens, search_term, artist_id)
+            stmt = stmt.order_by(Track.crowd_trust_score.desc()).limit(limit)
+            res = await session.execute(stmt)
             return list(res.scalars().all())
 
-    @staticmethod
-    async def _query_youtube_music_candidates(search_term: str, limit: int) -> List[Track]:
+    @classmethod
+    async def _query_youtube_music_candidates(
+        cls,
+        tag_tokens: List[str],
+        search_term: str,
+        limit: int,
+        artist_id: Optional[uuid.UUID] = None,
+    ) -> List[Track]:
         async with AsyncSessionLocal() as session:
             stmt = (
                 select(Track)
@@ -195,16 +324,9 @@ class DisambiguationService:
                     )
                 )
             )
-            if search_term:
-                stmt = stmt.where(
-                    or_(
-                        Track.title.ilike(search_term),
-                        Artist.name.ilike(search_term),
-                        Album.title.ilike(search_term),
-                        Track.version_tag.ilike(search_term),
-                    )
-                )
-            res = await session.execute(stmt.limit(limit))
+            stmt = cls._apply_tag_and_text_filters(stmt, tag_tokens, search_term, artist_id)
+            stmt = stmt.order_by(Track.crowd_trust_score.desc()).limit(limit)
+            res = await session.execute(stmt)
             return list(res.scalars().all())
 
     @classmethod
@@ -214,13 +336,15 @@ class DisambiguationService:
         query: str,
         include_unverified: bool = True,
         limit: int = 60,
+        artist_id: Optional[uuid.UUID] = None,
     ) -> Dict[str, Any]:
         """
         Query Spotify and YouTube Music search endpoints simultaneously via `asyncio.gather`,
-        apply heuristic trust scoring (+50 verified/Topic, +20*log10(views), -40 noise patterns),
-        and return the canonical track record with the highest crowd trust score.
+        supporting `#hashtag` style filtering + exact `artist_id` + free-text queries,
+        and return canonical track records ranked by crowd trust score.
         """
-        cleaned = query.strip()
+        tag_tokens, free_text = parse_hashtags_and_text(query)
+        cleaned = free_text.strip()
         base_token = re.sub(
             r"\b(official|audio|video|live|sped up|slowed|cover|remix|playlist|reaction|karaoke)\b",
             "",
@@ -231,8 +355,8 @@ class DisambiguationService:
 
         # Query Spotify and YouTube Music candidate pools simultaneously
         spotify_pool, yt_pool = await asyncio.gather(
-            cls._query_spotify_candidates(search_term, limit * 2),
-            cls._query_youtube_music_candidates(search_term, limit * 2),
+            cls._query_spotify_candidates(tag_tokens, search_term, limit * 2, artist_id),
+            cls._query_youtube_music_candidates(tag_tokens, search_term, limit * 2, artist_id),
         )
 
         # Merge unique tracks by UUID
@@ -369,4 +493,147 @@ class DisambiguationService:
             "version_tag": track.version_tag,
             "user_vote": resulting_user_vote,
             "updated_trust_metrics": metrics,
+        }
+
+    @classmethod
+    async def list_style_tags(cls, db: AsyncSession) -> List[Dict[str, Any]]:
+        """
+        Return all available `#標籤` style options from PostgreSQL with live track counts and artist counts.
+        """
+        genre_rows = (
+            await db.execute(
+                select(
+                    Track.genre,
+                    func.count(Track.id),
+                    func.count(func.distinct(Track.artist_id)),
+                )
+                .where(Track.is_official_release.is_(True))
+                .group_by(Track.genre)
+            )
+        ).all()
+        genre_stats = {g: (int(tc), int(ac)) for g, tc, ac in genre_rows}
+
+        sub_rows = (
+            await db.execute(
+                select(
+                    Track.subgenre,
+                    func.count(Track.id),
+                    func.count(func.distinct(Track.artist_id)),
+                )
+                .where(Track.is_official_release.is_(True))
+                .group_by(Track.subgenre)
+            )
+        ).all()
+        sub_stats = {sg: (int(tc), int(ac)) for sg, tc, ac in sub_rows}
+
+        tags_out: List[Dict[str, Any]] = []
+        for item in STYLE_TAG_CATALOG:
+            if item["field"] == "genre":
+                tc, ac = genre_stats.get(item["value"], (0, 0))
+            else:
+                tc, ac = sub_stats.get(item["value"], (0, 0))
+            if tc <= 0:
+                continue
+            tags_out.append(
+                {
+                    "tag": item["tag"],
+                    "subtitle": item["subtitle"],
+                    "category": item["category"],
+                    "field": item["field"],
+                    "value": item["value"],
+                    "track_count": tc,
+                    "artist_count": ac,
+                }
+            )
+        return tags_out
+
+    @classmethod
+    async def list_artists_by_style_tag(
+        cls,
+        db: AsyncSession,
+        tag_query: str,
+        limit: int = 48,
+    ) -> Dict[str, Any]:
+        """
+        Given a `#標籤` style (e.g. `#K-Pop`, `#粵語黃金經典`, `#動漫與Vocaloid`),
+        return the artists in that style paired with the cover URL and title of each artist's
+        **most-viewed (`view_count` highest) album** in PostgreSQL!
+        """
+        raw_clean = tag_query.lstrip("#").strip()
+        mapped = TAG_LOOKUP_MAP.get(raw_clean.lower())
+        display_tag = f"#{raw_clean}"
+        subtitle = raw_clean
+
+        for item in STYLE_TAG_CATALOG:
+            if (
+                item["tag"].lstrip("#").lower() == raw_clean.lower()
+                or item["value"].lower() == raw_clean.lower()
+            ):
+                display_tag = item["tag"]
+                subtitle = item["subtitle"]
+                break
+
+        if mapped:
+            field_name, exact_val = mapped
+            style_cond = Track.genre == exact_val if field_name == "genre" else Track.subgenre == exact_val
+        else:
+            pat = f"%{raw_clean}%"
+            style_cond = or_(Track.genre.ilike(pat), Track.subgenre.ilike(pat))
+
+        stmt = (
+            select(
+                Artist.id,
+                Artist.name,
+                Album.id,
+                Album.title,
+                Album.cover_url,
+                func.max(Track.cover_url).label("fallback_track_cover"),
+                func.sum(Track.view_count).label("album_views"),
+                func.count(Track.id).label("album_track_count"),
+            )
+            .join(Artist, Track.artist_id == Artist.id)
+            .join(Album, Track.album_id == Album.id)
+            .where(style_cond, Track.is_official_release.is_(True))
+            .group_by(Artist.id, Artist.name, Album.id, Album.title, Album.cover_url)
+        )
+        rows = (await db.execute(stmt)).all()
+
+        artists_agg: Dict[uuid.UUID, Dict[str, Any]] = {}
+        for art_id, art_name, alb_id, alb_title, alb_cover, fb_cover, alb_views, alb_tracks in rows:
+            views_int = int(alb_views or 0)
+            tracks_int = int(alb_tracks or 0)
+            resolved_cover = alb_cover or fb_cover
+
+            entry = artists_agg.get(art_id)
+            if not entry:
+                artists_agg[art_id] = {
+                    "artist_id": str(art_id),
+                    "artist_name": art_name,
+                    "top_album_id": str(alb_id),
+                    "top_album_title": alb_title,
+                    "top_album_cover_url": resolved_cover,
+                    "top_album_views": views_int,
+                    "total_views": views_int,
+                    "track_count": tracks_int,
+                }
+            else:
+                entry["total_views"] += views_int
+                entry["track_count"] += tracks_int
+                if views_int > entry["top_album_views"]:
+                    entry["top_album_views"] = views_int
+                    entry["top_album_id"] = str(alb_id)
+                    entry["top_album_title"] = alb_title
+                    entry["top_album_cover_url"] = resolved_cover
+
+        sorted_artists = sorted(
+            artists_agg.values(),
+            key=lambda x: (x["total_views"], x["track_count"]),
+            reverse=True,
+        )[:limit]
+
+        return {
+            "tag": display_tag,
+            "subtitle": subtitle,
+            "total_artists": len(artists_agg),
+            "artists": sorted_artists,
         }

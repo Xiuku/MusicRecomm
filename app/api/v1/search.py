@@ -21,9 +21,29 @@ class CrowdVoteRequest(BaseModel):
     previous_vote: Optional[str] = None  # "upvote" | "downvote" | None
 
 
+@router.get("/tags")
+async def get_style_hashtag_catalog(
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Return all `#標籤` style options for the glassmorphic Browse grid."""
+    tags = await DisambiguationService.list_style_tags(db=db)
+    return {"total": len(tags), "tags": tags}
+
+
+@router.get("/tags/artists")
+async def get_artists_by_style_hashtag(
+    tag: str = Query(..., description="Selected style hashtag, e.g. '#K-Pop' or '#粵語黃金經典'"),
+    limit: int = Query(default=48, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Return artists in the selected `#標籤` style along with each artist's most-viewed album cover."""
+    return await DisambiguationService.list_artists_by_style_tag(db=db, tag_query=tag, limit=limit)
+
+
 @router.get("/disambiguate")
 async def disambiguate_search(
-    q: str = Query(default="", description="Track title, artist, album, or version query"),
+    q: str = Query(default="", description="Track title, artist, album, or #hashtag query"),
+    artist_id: Optional[uuid.UUID] = Query(default=None, description="Optional exact artist UUID filter"),
     include_unverified: bool = Query(
         default=True,
         description="Include unofficial/cover/remix/karaoke variants to demonstrate heuristic trust scoring",
@@ -41,6 +61,7 @@ async def disambiguate_search(
     return await DisambiguationService.disambiguate_search(
         db=db,
         query=q,
+        artist_id=artist_id,
         include_unverified=include_unverified,
         limit=limit,
     )

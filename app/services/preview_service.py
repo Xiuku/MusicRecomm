@@ -42,54 +42,70 @@ class PreviewService:
         }
 
     @staticmethod
-    async def lookup_itunes_preview_url(title: str, artist_name: str) -> Tuple[Optional[str], Optional[str]]:
-        """On-demand lookup of `(preview_url, apple_music_id)` from Apple iTunes JP public API."""
+    async def lookup_itunes_preview_url(
+        title: str,
+        artist_name: str,
+        genre: str = "J-Pop",
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """On-demand lookup of `(preview_url, apple_music_id)` from regional Apple iTunes public API."""
         query = f"{artist_name} {title}".strip()
         if not query:
             return None, None
+
+        g_lower = (genre or "").lower()
+        if "chinese" in g_lower or "mando" in g_lower or "canto" in g_lower:
+            countries = ["TW", "HK"]
+        elif "k-pop" in g_lower:
+            countries = ["KR", "US"]
+        elif "western" in g_lower or g_lower == "pop":
+            countries = ["US"]
+        else:
+            countries = ["JP", "US"]
+
         try:
             async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
-                resp = await client.get(
-                    ITUNES_SEARCH_URL,
-                    params={
-                        "term": query,
-                        "country": "JP",
-                        "media": "music",
-                        "entity": "song",
-                        "limit": 8,
-                    },
-                )
-                if resp.status_code != 200:
-                    return None, None
-                results = resp.json().get("results", [])
-                norm_target_title = normalize_music_text(title)
-                norm_target_artist = normalize_music_text(artist_name)
-
-                # Pass 1: exact/substring normalized title + artist match
-                for item in results:
-                    p_url = item.get("previewUrl")
-                    if not p_url:
+                for country_code in countries:
+                    resp = await client.get(
+                        ITUNES_SEARCH_URL,
+                        params={
+                            "term": query,
+                            "country": country_code,
+                            "media": "music",
+                            "entity": "song",
+                            "limit": 8,
+                        },
+                    )
+                    if resp.status_code != 200:
                         continue
-                    it_title = normalize_music_text(item.get("trackName") or "")
-                    it_artist = normalize_music_text(item.get("artistName") or "")
-                    if (norm_target_title and norm_target_title in it_title) or (
-                        it_title and it_title in norm_target_title
-                    ):
-                        if not norm_target_artist or (
+                    results = resp.json().get("results", [])
+                    norm_target_title = normalize_music_text(title)
+                    norm_target_artist = normalize_music_text(artist_name)
+
+                    # Pass 1: exact/substring normalized title + artist match
+                    for item in results:
+                        p_url = item.get("previewUrl")
+                        if not p_url:
+                            continue
+                        it_title = normalize_music_text(item.get("trackName") or "")
+                        it_artist = normalize_music_text(item.get("artistName") or "")
+                        if (norm_target_title and norm_target_title in it_title) or (
+                            it_title and it_title in norm_target_title
+                        ):
+                            if not norm_target_artist or (
+                                norm_target_artist in it_artist or it_artist in norm_target_artist
+                            ):
+                                aid = str(item["trackId"]) if item.get("trackId") else None
+                                return p_url, aid
+
+                    # Pass 2: first result matching artist if title is romanized vs native script
+                    for item in results:
+                        p_url = item.get("previewUrl")
+                        it_artist = normalize_music_text(item.get("artistName") or "")
+                        if p_url and norm_target_artist and (
                             norm_target_artist in it_artist or it_artist in norm_target_artist
                         ):
                             aid = str(item["trackId"]) if item.get("trackId") else None
                             return p_url, aid
-
-                # Pass 2: first result matching artist if title is romanized vs Japanese
-                for item in results:
-                    p_url = item.get("previewUrl")
-                    it_artist = normalize_music_text(item.get("artistName") or "")
-                    if p_url and norm_target_artist and (
-                        norm_target_artist in it_artist or it_artist in norm_target_artist
-                    ):
-                        aid = str(item["trackId"]) if item.get("trackId") else None
-                        return p_url, aid
         except Exception:
             pass
         return None, None
@@ -184,6 +200,7 @@ class PreviewService:
             resolved_new_preview, resolved_apple_id = await cls.lookup_itunes_preview_url(
                 title=track.title,
                 artist_name=artist_name,
+                genre=track.genre,
             )
             if resolved_new_preview:
                 preview_url = resolved_new_preview

@@ -110,16 +110,22 @@ class AggregatorService:
             or (f"https://www.youtube.com/watch?v={track.youtube_video_id}" if track.youtube_video_id else None)
             or f"https://www.youtube.com/results?search_query={search_q}"
         )
+        g_low = (track.genre or "").lower()
+        apple_region = (
+            "tw" if "chinese" in g_low else "kr" if "k-pop" in g_low else "us" if "western" in g_low else "jp"
+        )
+        amazon_domain = "music.amazon.co.jp" if apple_region == "jp" else "music.amazon.com"
+
         apple_music_url = (
             cached_db_links.get("apple_music")
-            or (f"https://music.apple.com/jp/song/{track.apple_music_id}" if track.apple_music_id else None)
-            or f"https://music.apple.com/jp/search?term={search_q}"
+            or (f"https://music.apple.com/{apple_region}/song/{track.apple_music_id}" if track.apple_music_id else None)
+            or f"https://music.apple.com/{apple_region}/search?term={search_q}"
         )
         tidal_url = cached_db_links.get("tidal") or f"https://listen.tidal.com/search?q={search_q}"
         deezer_url = cached_db_links.get("deezer") or f"https://www.deezer.com/search/{search_q}"
         amazon_music_url = (
             cached_db_links.get("amazon_music")
-            or f"https://music.amazon.co.jp/search/{search_q}"
+            or f"https://{amazon_domain}/search/{search_q}"
         )
 
         platforms: Dict[str, Dict[str, Any]] = {
