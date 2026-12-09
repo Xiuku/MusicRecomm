@@ -174,6 +174,8 @@ async def _execute_hierarchical_recommendations(
         .options(selectinload(Track.artist), selectinload(Track.album))
         .where(
             Track.album_id == seed.album_id,
+            Track.genre == seed.genre,
+            Track.subgenre == seed.subgenre,
             Track.id.not_in(excluded_ids),
             Track.is_official_release.is_(True),
         )
@@ -186,13 +188,15 @@ async def _execute_hierarchical_recommendations(
         results.append(cand)
         excluded_ids.add(cand.id)
 
-    # Step 2 (Artist): If len(results) < limit, query top crowd-scored tracks by same artist_id
+    # Step 2 (Artist): If len(results) < limit, query top crowd-scored tracks by same artist_id within closed genre/subgenre
     if len(results) < limit:
         artist_stmt = (
             select(Track)
             .options(selectinload(Track.artist), selectinload(Track.album))
             .where(
                 Track.artist_id == seed.artist_id,
+                Track.genre == seed.genre,
+                Track.subgenre == seed.subgenre,
                 Track.album_id != seed.album_id,
                 Track.id.not_in(excluded_ids),
                 Track.is_official_release.is_(True),
@@ -372,6 +376,7 @@ class HierarchicalRecommenderService:
                     .options(selectinload(Track.artist), selectinload(Track.album))
                     .where(
                         Track.album_id == seed.album_id,
+                        Track.genre == seed.genre,
                         Track.id.not_in(disliked_or_skipped_ids),
                         Track.is_official_release.is_(True),
                     )
@@ -386,7 +391,7 @@ class HierarchicalRecommenderService:
                 seen_album_titles.add(norm_title)
                 album_tracks.append(t)
 
-        # Tier 2: Same Artist (other albums by the same artist, deduplicated by song title & never drained by view_card!)
+        # Tier 2: Same Artist (other albums by the same artist within closed genre, deduplicated by song title!)
         artist_tracks_raw = list(
             (
                 await db.execute(
@@ -394,6 +399,7 @@ class HierarchicalRecommenderService:
                     .options(selectinload(Track.artist), selectinload(Track.album))
                     .where(
                         Track.artist_id == seed.artist_id,
+                        Track.genre == seed.genre,
                         Track.album_id != seed.album_id,
                         Track.id.not_in(disliked_or_skipped_ids),
                         Track.is_official_release.is_(True),

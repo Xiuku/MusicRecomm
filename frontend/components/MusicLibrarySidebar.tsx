@@ -112,9 +112,11 @@ export const MusicLibrarySidebar: React.FC<MusicLibrarySidebarProps> = ({
                 const isActive = activeTrackId === item.track_id;
                 return (
                   <li key={`${activeTab}-${item.track_id}`}>
-                    <button
-                      type="button"
-                      onClick={() => {
+                    <a
+                      href={`/?track=${encodeURIComponent(item.track_id)}`}
+                      onClick={(e) => {
+                        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+                        e.preventDefault();
                         onSelectTrack(item);
                         onClose();
                       }}
@@ -134,7 +136,7 @@ export const MusicLibrarySidebar: React.FC<MusicLibrarySidebarProps> = ({
                       <span className="shrink-0 max-w-[45%] text-[11px] text-slate-400 truncate">
                         — {item.artist_name}
                       </span>
-                    </button>
+                    </a>
                   </li>
                 );
               })}

@@ -2,9 +2,9 @@ import asyncio
 import math
 import re
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -13,24 +13,28 @@ from app.models.track import Album, Artist, Track
 
 # Canonical #Hashtag catalog mapping user-friendly Chinese/English #tags to DB (field, exact_value)
 STYLE_TAG_CATALOG: List[Dict[str, str]] = [
-    # 4 Major Genre Tags
-    {"tag": "#J-Pop", "subtitle": "日語流行音樂", "category": "主曲風", "field": "genre", "value": "J-Pop"},
-    {"tag": "#K-Pop", "subtitle": "韓國流行音樂", "category": "主曲風", "field": "genre", "value": "K-Pop"},
-    {"tag": "#歐美流行", "subtitle": "Western Pop", "category": "主曲風", "field": "genre", "value": "Western Pop"},
-    {"tag": "#中文老歌", "subtitle": "70–00年代經典金曲", "category": "主曲風", "field": "genre", "value": "Chinese Classic"},
-    # 12 Detailed Style / Subgenre Tags
-    {"tag": "#日系主流流行", "subtitle": "J-Pop Mainstream", "category": "細分風格", "field": "subgenre", "value": "J-Pop Mainstream"},
-    {"tag": "#動漫與Vocaloid", "subtitle": "Anime / Vocaloid J-Pop", "category": "細分風格", "field": "subgenre", "value": "Anime / Vocaloid J-Pop"},
-    {"tag": "#日系搖滾樂團", "subtitle": "J-Rock / Band Pop", "category": "細分風格", "field": "subgenre", "value": "J-Rock / Band Pop"},
-    {"tag": "#韓系偶像舞曲", "subtitle": "K-Pop Idol / Dance", "category": "細分風格", "field": "subgenre", "value": "K-Pop Idol / Dance"},
-    {"tag": "#韓劇OST與抒情", "subtitle": "K-Ballad / Band / OST", "category": "細分風格", "field": "subgenre", "value": "K-Ballad / Band / OST"},
-    {"tag": "#韓系R&B與嘻哈", "subtitle": "K-R&B / Hip-Hop", "category": "細分風格", "field": "subgenre", "value": "K-R&B / Hip-Hop"},
-    {"tag": "#粵語黃金經典", "subtitle": "Cantopop Golden Era", "category": "細分風格", "field": "subgenre", "value": "Cantopop Golden Era"},
-    {"tag": "#華語經典老歌", "subtitle": "Mandopop Classic", "category": "細分風格", "field": "subgenre", "value": "Mandopop Classic"},
-    {"tag": "#台語與民歌經典", "subtitle": "Taiwanese / Folk Classic", "category": "細分風格", "field": "subgenre", "value": "Taiwanese / Folk Classic"},
-    {"tag": "#歐美主流流行", "subtitle": "Mainstream Western Pop", "category": "細分風格", "field": "subgenre", "value": "Mainstream Western Pop"},
-    {"tag": "#歐美舞曲合成器", "subtitle": "Dance / Synth Pop", "category": "細分風格", "field": "subgenre", "value": "Dance / Synth Pop"},
-    {"tag": "#歐美流行搖滾", "subtitle": "Alt / Pop Rock", "category": "細分風格", "field": "subgenre", "value": "Alt / Pop Rock"},
+    # 5 Major Genre Tags
+    {"tag": "#Vocaloid", "subtitle": "ボカロP 原創 · 官方 Miku 與個人合作曲", "category": "主曲風", "field": "genre", "value": "Vocaloid", "artist_role": "P主"},
+    {"tag": "#J-Pop", "subtitle": "日語流行音樂", "category": "主曲風", "field": "genre", "value": "J-Pop", "artist_role": "歌手"},
+    {"tag": "#K-Pop", "subtitle": "韓國流行音樂", "category": "主曲風", "field": "genre", "value": "K-Pop", "artist_role": "歌手"},
+    {"tag": "#歐美流行", "subtitle": "Western Pop", "category": "主曲風", "field": "genre", "value": "Western Pop", "artist_role": "歌手"},
+    {"tag": "#中文老歌", "subtitle": "70–00年代經典金曲", "category": "主曲風", "field": "genre", "value": "Chinese Classic", "artist_role": "歌手"},
+    # Detailed Style / Subgenre Tags
+    {"tag": "#ボカロ電音流行", "subtitle": "Vocaloid Electro / Pop", "category": "細分風格", "field": "subgenre", "value": "Vocaloid Electro / Pop", "artist_role": "P主"},
+    {"tag": "#ボカロ搖滾", "subtitle": "Vocaloid Rock / Band", "category": "細分風格", "field": "subgenre", "value": "Vocaloid Rock / Band", "artist_role": "P主"},
+    {"tag": "#ボカロ殿堂經典", "subtitle": "Vocaloid Hall of Legend", "category": "細分風格", "field": "subgenre", "value": "Vocaloid Hall of Legend", "artist_role": "P主"},
+    {"tag": "#日系主流流行", "subtitle": "J-Pop Mainstream", "category": "細分風格", "field": "subgenre", "value": "J-Pop Mainstream", "artist_role": "歌手"},
+    {"tag": "#日系動漫歌曲", "subtitle": "Anime J-Pop", "category": "細分風格", "field": "subgenre", "value": "Anime J-Pop", "artist_role": "歌手"},
+    {"tag": "#日系搖滾樂團", "subtitle": "J-Rock / Band Pop", "category": "細分風格", "field": "subgenre", "value": "J-Rock / Band Pop", "artist_role": "歌手"},
+    {"tag": "#韓系偶像舞曲", "subtitle": "K-Pop Idol / Dance", "category": "細分風格", "field": "subgenre", "value": "K-Pop Idol / Dance", "artist_role": "歌手"},
+    {"tag": "#韓劇OST與抒情", "subtitle": "K-Ballad / Band / OST", "category": "細分風格", "field": "subgenre", "value": "K-Ballad / Band / OST", "artist_role": "歌手"},
+    {"tag": "#韓系R&B與嘻哈", "subtitle": "K-R&B / Hip-Hop", "category": "細分風格", "field": "subgenre", "value": "K-R&B / Hip-Hop", "artist_role": "歌手"},
+    {"tag": "#粵語黃金經典", "subtitle": "Cantopop Golden Era", "category": "細分風格", "field": "subgenre", "value": "Cantopop Golden Era", "artist_role": "歌手"},
+    {"tag": "#華語經典老歌", "subtitle": "Mandopop Classic", "category": "細分風格", "field": "subgenre", "value": "Mandopop Classic", "artist_role": "歌手"},
+    {"tag": "#台語與民歌經典", "subtitle": "Taiwanese / Folk Classic", "category": "細分風格", "field": "subgenre", "value": "Taiwanese / Folk Classic", "artist_role": "歌手"},
+    {"tag": "#歐美主流流行", "subtitle": "Mainstream Western Pop", "category": "細分風格", "field": "subgenre", "value": "Mainstream Western Pop", "artist_role": "歌手"},
+    {"tag": "#歐美舞曲合成器", "subtitle": "Dance / Synth Pop", "category": "細分風格", "field": "subgenre", "value": "Dance / Synth Pop", "artist_role": "歌手"},
+    {"tag": "#歐美流行搖滾", "subtitle": "Alt / Pop Rock", "category": "細分風格", "field": "subgenre", "value": "Alt / Pop Rock", "artist_role": "歌手"},
 ]
 
 TAG_LOOKUP_MAP: Dict[str, Tuple[str, str]] = {}
@@ -45,6 +49,14 @@ for _entry in STYLE_TAG_CATALOG:
 # Additional convenient shorthand hashtag aliases
 TAG_LOOKUP_MAP.update(
     {
+        "vocaloid": ("genre", "Vocaloid"),
+        "ボカロ": ("genre", "Vocaloid"),
+        "ボカロp": ("genre", "Vocaloid"),
+        "p主": ("genre", "Vocaloid"),
+        "miku": ("genre", "Vocaloid"),
+        "初音": ("genre", "Vocaloid"),
+        "初音ミク": ("genre", "Vocaloid"),
+        "初音未来": ("genre", "Vocaloid"),
         "jpop": ("genre", "J-Pop"),
         "日文": ("genre", "J-Pop"),
         "日語": ("genre", "J-Pop"),
@@ -57,14 +69,145 @@ TAG_LOOKUP_MAP.update(
         "華語": ("subgenre", "Mandopop Classic"),
         "粵語": ("subgenre", "Cantopop Golden Era"),
         "台語": ("subgenre", "Taiwanese / Folk Classic"),
-        "anime": ("subgenre", "Anime / Vocaloid J-Pop"),
-        "動漫": ("subgenre", "Anime / Vocaloid J-Pop"),
-        "vocaloid": ("subgenre", "Anime / Vocaloid J-Pop"),
+        "anime": ("subgenre", "Anime J-Pop"),
+        "動漫": ("subgenre", "Anime J-Pop"),
         "jrock": ("subgenre", "J-Rock / Band Pop"),
         "cantopop": ("subgenre", "Cantopop Golden Era"),
         "mandopop": ("subgenre", "Mandopop Classic"),
     }
 )
+
+# Bidirectional Producer (P主) <-> Solo / Band / Unit / Romanized alias groups
+PRODUCER_ALIAS_GROUPS: List[List[str]] = [
+    ["ryo", "ryo (supercell)", "supercell", "egoist"],
+    ["kz", "kz (livetune)", "livetune", "livetune+"],
+    ["ハチ", "hachi", "米津玄師", "kenshi yonezu"],
+    ["ayase", "yoasobi"],
+    ["n-buna", "ナブナ", "ヨルシカ", "yorushika"],
+    ["バルーン", "balloon", "須田景凪", "keina suda"],
+    ["wowaka", "ヲワカ", "ヒトリエ", "hitorie"],
+    ["有機酸", "ewe", "神山羊", "yoh kamiyama"],
+    ["ツミキ", "tsumiki", "nomelon nolemon", "aooo"],
+    ["40mp", "イナメトオル"],
+    ["honeyworks", "ハニワ", "chico with honeyworks", "lip×lip"],
+    ["まふまふ", "mafumafu", "after the rain"],
+    ["そらる", "soraru", "after the rain"],
+    ["じん", "自然の敵p", "jin"],
+    ["kemu", "堀江晶太", "penguin research"],
+    ["キタニタツヤ", "tatsuya kitani", "こんにちは谷田さん", "gemn"],
+    ["eve", "いぶ"],
+    ["syudou", "しゅどう"],
+    ["giga", "ギガ", "giga & teddyloid", "teddyloid"],
+    ["reol", "れをる"],
+    ["deco*27", "deco27", "デコニーナ"],
+    ["ピノキオピー", "pinocchiop"],
+    ["みきとp", "mikitop"],
+    ["かいりきベア", "kairiki bear"],
+    ["kanaria", "カナリア"],
+    ["すりぃ", "surii"],
+    ["煮ル果実", "nilfruits"],
+    ["てにをは", "teniwoha"],
+    ["稲葉曇", "inabakumori"],
+    ["いよわ", "iyowa"],
+    ["orangestar", "蜜柑星p"],
+    ["ナユタン星人", "nayutaliean"],
+    ["八王子p", "hachiojip"],
+    ["cosmo@暴走p", "cosmo"],
+    ["aqu3ra", "アクエラ"],
+    ["yuigot"],
+    ["chinozo", "ちのぞー"],
+    ["原口沙輔", "sasuke haraguchi"],
+    ["くじら", "whale don't sleep"],
+    ["なとり", "natori"],
+    ["まらしぃ", "marasy"],
+    ["mitchie m"],
+    ["傘村トータ", "kasamura tota"],
+    ["栗山夕璃", "蜂屋ななし", "van de shop"],
+    ["和田たけあき", "くらげp"],
+    ["れるりり", "rerulili"],
+    ["oster project"],
+    ["sasakure.uk", "ササクレuk"],
+    ["黒うさp", "whiteroom"],
+    ["蝶々p", "一之瀬ユウ"],
+    ["みゆはん", "mewhan"],
+    ["柊マグネタイト", "hiiragi magnetite"],
+    ["柊キライ", "hiiragi kirai"],
+    ["miku", "初音ミク", "初音未来", "hatsune miku"],
+    ["ika", "ika_mo", "鶴田加茂"],
+    ["伊野奏", "inosoo"],
+    ["東京真中", "tokyo manaka"],
+]
+
+# Cross-language Anime / Game / Collaboration theme synonym groups
+THEME_SYNONYM_GROUPS: List[List[str]] = [
+    ["寶可夢", "神奇寶貝", "ポケモン", "ポケットモンスター", "ポケミク", "project voltage", "pokemon"],
+    ["超時空輝夜姬", "輝夜姬", "超輝夜姬", "超かぐや姫", "かぐや姫", "cosmic princess kaguya", "cpk!", "かぐや様は告らせたい", "かぐや様"],
+    ["崩壞星穹鐵道", "星穹鐵道", "崩壊：スターレイル", "崩壊スターレイル", "スターレイル", "honkai: star rail", "honkai star rail"],
+    ["回憶", "メモリ", "memory"],
+    ["世界計畫", "プロセカ", "プロジェクトセカイ", "project sekai"],
+    ["鏈鋸人", "チェンソーマン", "chainsaw man"],
+    ["咒術迴戰", "呪術廻戦", "jujutsu kaisen"],
+    ["我推的孩子", "推しの子", "oshi no ko"],
+    ["葬送的芙莉蓮", "葬送のフリーレン", "frieren"],
+    ["魔法使之夜", "魔法使いの夜", "witch on the holy night"],
+    ["罪惡王冠", "ギルティクラウン", "guilty crown"],
+    ["化物語", "物語シリーズ", "monogatari"],
+]
+
+SEARCH_EXPANSION_MAP: Dict[str, List[str]] = {}
+for _grp in PRODUCER_ALIAS_GROUPS + THEME_SYNONYM_GROUPS:
+    _norm_grp = [x.strip().lower() for x in _grp if x.strip()]
+    for _term in _norm_grp:
+        existing = SEARCH_EXPANSION_MAP.setdefault(_term, [])
+        for _peer in _norm_grp:
+            if _peer not in existing:
+                existing.append(_peer)
+
+QUERY_CONNECTOR_RE = re.compile(
+    r"(?:\s+|[、，,／/|｜&＆×✕【】「」『』（）()：:♪]+|(?<=[\w\u3040-\u9fff])(?:與|和|跟|及)(?=[\w\u3040-\u9fff]))"
+)
+QUERY_IGNORE_STOPWORDS = {"feat", "feat.", "ft", "ft.", "が", "の", "を", "に"}
+QUERY_DESCRIPTIVE_SUFFIX_RE = re.compile(
+    r"(動漫合作曲|遊戲合作曲|合作歌曲|合作曲|動漫主題曲|主題曲|片頭曲|片尾曲|插入曲|劇中歌|個人作曲|個人曲|提供曲|的歌曲|的歌)$"
+)
+SHORT_ASCII_TOKEN_RE = re.compile(r"^[a-z0-9*+-]{1,4}$", re.IGNORECASE)
+
+
+def tokenize_and_expand_query(cleaned_query: str) -> List[List[str]]:
+    """
+    Split a free-text query (e.g. 'Kz與寶可夢合作曲', 'Ryo 超時空輝夜姬', '回憶 / 東京真中 feat. 初音未来')
+    into normalized token groups, where each token group is expanded with P主 aliases
+    and JP/ZH/EN collaboration synonyms.
+    """
+    raw = (cleaned_query or "").strip()
+    if not raw:
+        return []
+
+    raw_low = raw.lower()
+    if raw_low in SEARCH_EXPANSION_MAP:
+        return [SEARCH_EXPANSION_MAP[raw_low]]
+
+    parts = [p.strip() for p in QUERY_CONNECTOR_RE.split(raw) if p and p.strip()]
+    tokens: List[str] = []
+    for p in parts:
+        if p.lower() in QUERY_IGNORE_STOPWORDS:
+            continue
+        stripped = QUERY_DESCRIPTIVE_SUFFIX_RE.sub("", p).strip()
+        if stripped and stripped.lower() not in QUERY_IGNORE_STOPWORDS:
+            tokens.append(stripped)
+        elif len(parts) == 1:
+            tokens.append(p)
+
+    expanded_groups: List[List[str]] = []
+    for tok in tokens:
+        t_low = tok.lower()
+        variants: List[str] = [t_low]
+        if t_low in SEARCH_EXPANSION_MAP:
+            for v in SEARCH_EXPANSION_MAP[t_low]:
+                if v not in variants:
+                    variants.append(v)
+        expanded_groups.append(variants)
+    return expanded_groups
 
 
 def parse_hashtags_and_text(raw_query: str) -> Tuple[List[str], str]:
@@ -241,54 +384,108 @@ class DisambiguationService:
         }
 
     @staticmethod
+    def _build_single_variant_clause(variant: str):
+        v = variant.strip()
+        like_pat = f"%{v}%"
+        producer_blob_col = Track.platform_publishers["producer_credit"]["search_blob"].astext
+        producer_key_col = Track.platform_publishers["producer_credit"]["producer_key"].astext
+
+        if SHORT_ASCII_TOKEN_RE.match(v):
+            # Word-bounded regex so short P主 names like 'ryo' or 'kz' never match unrelated 'Ryoko Hirosue'
+            escaped = re.escape(v)
+            boundary_rx = f"(^|[^a-z0-9]){escaped}($|[^a-z0-9])"
+            return or_(
+                Artist.name.op("~*")(boundary_rx),
+                Track.title.op("~*")(boundary_rx),
+                Album.title.op("~*")(boundary_rx),
+                Track.version_tag.op("~*")(boundary_rx),
+                func.lower(func.coalesce(producer_key_col, "")) == v.lower(),
+                func.coalesce(producer_blob_col, "").op("~*")(boundary_rx),
+            )
+
+        return or_(
+            Track.title.ilike(like_pat),
+            Artist.name.ilike(like_pat),
+            Album.title.ilike(like_pat),
+            Track.genre.ilike(like_pat),
+            Track.subgenre.ilike(like_pat),
+            Track.version_tag.ilike(like_pat),
+            Track.channel_name.ilike(like_pat),
+            func.coalesce(producer_blob_col, "").ilike(like_pat),
+        )
+
+    @classmethod
     def _apply_tag_and_text_filters(
+        cls,
         stmt,
         tag_tokens: List[str],
-        search_term: str,
+        cleaned_query: str,
         artist_id: Optional[uuid.UUID] = None,
+        include_producer_works: bool = False,
     ):
+        # Detect whether `#Vocaloid` (or Vocaloid P主 tag) is active with a P主 filter/search:
+        # Per user spec: inside `#Vocaloid`, searching/selecting a P主 automatically encompasses
+        # that P主's personal-name & collaboration J-Pop works (e.g. #Vocaloid -> Ryo -> 超時空輝夜姬).
+        has_vocaloid_genre_tag = any(
+            TAG_LOOKUP_MAP.get(rt.strip().lower()) == ("genre", "Vocaloid")
+            for rt in tag_tokens
+        )
+        vocaloid_with_producer_scope = has_vocaloid_genre_tag and (
+            artist_id is not None or bool(cleaned_query) or include_producer_works
+        )
+
         if artist_id is not None:
-            stmt = stmt.where(Track.artist_id == artist_id)
+            if include_producer_works or has_vocaloid_genre_tag:
+                aid_str = str(artist_id)
+                stmt = stmt.where(
+                    or_(
+                        Track.artist_id == artist_id,
+                        Track.platform_publishers["producer_credit"]["producer_artist_id"].astext == aid_str,
+                        Track.platform_publishers["secondary_producer_ids"].contains([aid_str]),
+                    )
+                )
+            else:
+                stmt = stmt.where(Track.artist_id == artist_id)
 
         for raw_tag in tag_tokens:
             mapped = TAG_LOOKUP_MAP.get(raw_tag.strip().lower())
             if mapped:
                 field_name, exact_val = mapped
                 if field_name == "genre":
-                    stmt = stmt.where(Track.genre == exact_val)
+                    if exact_val == "Vocaloid" and vocaloid_with_producer_scope:
+                        stmt = stmt.where(
+                            or_(
+                                Track.genre == "Vocaloid",
+                                and_(
+                                    Track.genre == "J-Pop",
+                                    or_(
+                                        Track.platform_publishers.has_key("producer_credit"),
+                                        Track.artist_id == artist_id if artist_id is not None else False,
+                                    ),
+                                ),
+                            )
+                        )
+                    else:
+                        stmt = stmt.where(Track.genre == exact_val)
                 else:
                     stmt = stmt.where(Track.subgenre == exact_val)
             else:
-                like_pat = f"%{raw_tag.strip()}%"
-                stmt = stmt.where(
-                    or_(
-                        Track.genre.ilike(like_pat),
-                        Track.subgenre.ilike(like_pat),
-                        Artist.name.ilike(like_pat),
-                        Album.title.ilike(like_pat),
-                    )
-                )
+                stmt = stmt.where(cls._build_single_variant_clause(raw_tag.strip()))
 
-        if search_term and artist_id is None:
-            stmt = stmt.where(
-                or_(
-                    Track.title.ilike(search_term),
-                    Artist.name.ilike(search_term),
-                    Album.title.ilike(search_term),
-                    Track.genre.ilike(search_term),
-                    Track.subgenre.ilike(search_term),
-                    Track.version_tag.ilike(search_term),
-                )
-            )
+        if cleaned_query and artist_id is None:
+            token_groups = tokenize_and_expand_query(cleaned_query)
+            for variants in token_groups:
+                stmt = stmt.where(or_(*(cls._build_single_variant_clause(v) for v in variants)))
         return stmt
 
     @classmethod
     async def _query_spotify_candidates(
         cls,
         tag_tokens: List[str],
-        search_term: str,
+        cleaned_query: str,
         limit: int,
         artist_id: Optional[uuid.UUID] = None,
+        include_producer_works: bool = False,
     ) -> List[Track]:
         async with AsyncSessionLocal() as session:
             stmt = (
@@ -298,7 +495,9 @@ class DisambiguationService:
                 .options(selectinload(Track.artist), selectinload(Track.album))
                 .where(Track.spotify_id.is_not(None))
             )
-            stmt = cls._apply_tag_and_text_filters(stmt, tag_tokens, search_term, artist_id)
+            stmt = cls._apply_tag_and_text_filters(
+                stmt, tag_tokens, cleaned_query, artist_id, include_producer_works
+            )
             stmt = stmt.order_by(Track.crowd_trust_score.desc()).limit(limit)
             res = await session.execute(stmt)
             return list(res.scalars().all())
@@ -307,9 +506,10 @@ class DisambiguationService:
     async def _query_youtube_music_candidates(
         cls,
         tag_tokens: List[str],
-        search_term: str,
+        cleaned_query: str,
         limit: int,
         artist_id: Optional[uuid.UUID] = None,
+        include_producer_works: bool = False,
     ) -> List[Track]:
         async with AsyncSessionLocal() as session:
             stmt = (
@@ -324,7 +524,9 @@ class DisambiguationService:
                     )
                 )
             )
-            stmt = cls._apply_tag_and_text_filters(stmt, tag_tokens, search_term, artist_id)
+            stmt = cls._apply_tag_and_text_filters(
+                stmt, tag_tokens, cleaned_query, artist_id, include_producer_works
+            )
             stmt = stmt.order_by(Track.crowd_trust_score.desc()).limit(limit)
             res = await session.execute(stmt)
             return list(res.scalars().all())
@@ -335,12 +537,13 @@ class DisambiguationService:
         db: AsyncSession,
         query: str,
         include_unverified: bool = True,
-        limit: int = 60,
+        limit: int = 80,
         artist_id: Optional[uuid.UUID] = None,
+        include_producer_works: bool = False,
     ) -> Dict[str, Any]:
         """
         Query Spotify and YouTube Music search endpoints simultaneously via `asyncio.gather`,
-        supporting `#hashtag` style filtering + exact `artist_id` + free-text queries,
+        supporting `#hashtag` style filtering + P主 alias & composer/tie-in resolution + free-text queries,
         and return canonical track records ranked by crowd trust score.
         """
         tag_tokens, free_text = parse_hashtags_and_text(query)
@@ -351,12 +554,16 @@ class DisambiguationService:
             cleaned,
             flags=re.IGNORECASE,
         ).strip()
-        search_term = f"%{base_token or cleaned}%" if cleaned else ""
+        effective_query = (base_token or cleaned) if cleaned else ""
 
         # Query Spotify and YouTube Music candidate pools simultaneously
         spotify_pool, yt_pool = await asyncio.gather(
-            cls._query_spotify_candidates(tag_tokens, search_term, limit * 2, artist_id),
-            cls._query_youtube_music_candidates(tag_tokens, search_term, limit * 2, artist_id),
+            cls._query_spotify_candidates(
+                tag_tokens, effective_query, limit * 2, artist_id, include_producer_works
+            ),
+            cls._query_youtube_music_candidates(
+                tag_tokens, effective_query, limit * 2, artist_id, include_producer_works
+            ),
         )
 
         # Merge unique tracks by UUID
@@ -541,6 +748,7 @@ class DisambiguationService:
                     "category": item["category"],
                     "field": item["field"],
                     "value": item["value"],
+                    "artist_role": item.get("artist_role", "歌手"),
                     "track_count": tc,
                     "artist_count": ac,
                 }
@@ -552,17 +760,20 @@ class DisambiguationService:
         cls,
         db: AsyncSession,
         tag_query: str,
-        limit: int = 48,
+        limit: int = 2000,
     ) -> Dict[str, Any]:
         """
-        Given a `#標籤` style (e.g. `#K-Pop`, `#粵語黃金經典`, `#動漫與Vocaloid`),
-        return the artists in that style paired with the cover URL and title of each artist's
+        Given a `#標籤` style (e.g. `#Vocaloid`, `#J-Pop`, `#K-Pop`, `#粵語黃金經典`),
+        return the artists / P主s in that style paired with the cover URL and title of each creator's
         **most-viewed (`view_count` highest) album** in PostgreSQL!
+        For `#Vocaloid`, each P主's work count & top album cover also integrates their personal-name
+        and collaboration J-Pop tracks (`producer_credit`) so `#Vocaloid -> P主` seamlessly covers all works.
         """
         raw_clean = tag_query.lstrip("#").strip()
         mapped = TAG_LOOKUP_MAP.get(raw_clean.lower())
         display_tag = f"#{raw_clean}"
         subtitle = raw_clean
+        artist_role = "P主" if "vocaloid" in raw_clean.lower() or "ボカロ" in raw_clean.lower() else "歌手"
 
         for item in STYLE_TAG_CATALOG:
             if (
@@ -571,8 +782,10 @@ class DisambiguationService:
             ):
                 display_tag = item["tag"]
                 subtitle = item["subtitle"]
+                artist_role = item.get("artist_role", artist_role)
                 break
 
+        is_vocaloid_main = mapped == ("genre", "Vocaloid")
         if mapped:
             field_name, exact_val = mapped
             style_cond = Track.genre == exact_val if field_name == "genre" else Track.subgenre == exact_val
@@ -580,34 +793,79 @@ class DisambiguationService:
             pat = f"%{raw_clean}%"
             style_cond = or_(Track.genre.ilike(pat), Track.subgenre.ilike(pat))
 
-        stmt = (
-            select(
-                Artist.id,
-                Artist.name,
-                Album.id,
-                Album.title,
-                Album.cover_url,
-                func.max(Track.cover_url).label("fallback_track_cover"),
-                func.sum(Track.view_count).label("album_views"),
-                func.count(Track.id).label("album_track_count"),
+        if is_vocaloid_main:
+            voca_stmt = (
+                select(
+                    func.cast(Artist.id, Track.dedup_fingerprint.type).label("creator_id"),
+                    Artist.name.label("creator_name"),
+                    Album.id,
+                    Album.title,
+                    Album.cover_url,
+                    func.max(Track.cover_url).label("fallback_track_cover"),
+                    func.sum(Track.view_count).label("album_views"),
+                    func.count(Track.id).label("album_track_count"),
+                )
+                .join(Artist, Track.artist_id == Artist.id)
+                .join(Album, Track.album_id == Album.id)
+                .where(Track.genre == "Vocaloid", Track.is_official_release.is_(True))
+                .group_by(Artist.id, Artist.name, Album.id, Album.title, Album.cover_url)
             )
-            .join(Artist, Track.artist_id == Artist.id)
-            .join(Album, Track.album_id == Album.id)
-            .where(style_cond, Track.is_official_release.is_(True))
-            .group_by(Artist.id, Artist.name, Album.id, Album.title, Album.cover_url)
-        )
-        rows = (await db.execute(stmt)).all()
+            prod_id_col = Track.platform_publishers["producer_credit"]["producer_artist_id"].astext
+            prod_name_col = Track.platform_publishers["producer_credit"]["producer_name"].astext
+            collab_stmt = (
+                select(
+                    prod_id_col.label("creator_id"),
+                    prod_name_col.label("creator_name"),
+                    Album.id,
+                    Album.title,
+                    Album.cover_url,
+                    func.max(Track.cover_url).label("fallback_track_cover"),
+                    func.sum(Track.view_count).label("album_views"),
+                    func.count(Track.id).label("album_track_count"),
+                )
+                .join(Artist, Track.artist_id == Artist.id)
+                .join(Album, Track.album_id == Album.id)
+                .where(
+                    Track.genre == "J-Pop",
+                    Track.is_official_release.is_(True),
+                    Track.platform_publishers.has_key("producer_credit"),
+                    prod_id_col.is_not(None),
+                    prod_name_col.is_not(None),
+                )
+                .group_by(prod_id_col, prod_name_col, Album.id, Album.title, Album.cover_url)
+            )
+            voca_rows, collab_rows = (await db.execute(voca_stmt)).all(), (await db.execute(collab_stmt)).all()
+            rows = list(voca_rows) + list(collab_rows)
+        else:
+            stmt = (
+                select(
+                    Artist.id,
+                    Artist.name,
+                    Album.id,
+                    Album.title,
+                    Album.cover_url,
+                    func.max(Track.cover_url).label("fallback_track_cover"),
+                    func.sum(Track.view_count).label("album_views"),
+                    func.count(Track.id).label("album_track_count"),
+                )
+                .join(Artist, Track.artist_id == Artist.id)
+                .join(Album, Track.album_id == Album.id)
+                .where(style_cond, Track.is_official_release.is_(True))
+                .group_by(Artist.id, Artist.name, Album.id, Album.title, Album.cover_url)
+            )
+            rows = (await db.execute(stmt)).all()
 
-        artists_agg: Dict[uuid.UUID, Dict[str, Any]] = {}
+        artists_agg: Dict[str, Dict[str, Any]] = {}
         for art_id, art_name, alb_id, alb_title, alb_cover, fb_cover, alb_views, alb_tracks in rows:
             views_int = int(alb_views or 0)
             tracks_int = int(alb_tracks or 0)
             resolved_cover = alb_cover or fb_cover
+            key_str = str(art_id)
 
-            entry = artists_agg.get(art_id)
+            entry = artists_agg.get(key_str)
             if not entry:
-                artists_agg[art_id] = {
-                    "artist_id": str(art_id),
+                artists_agg[key_str] = {
+                    "artist_id": key_str,
                     "artist_name": art_name,
                     "top_album_id": str(alb_id),
                     "top_album_title": alb_title,
@@ -634,6 +892,7 @@ class DisambiguationService:
         return {
             "tag": display_tag,
             "subtitle": subtitle,
+            "artist_role": artist_role,
             "total_artists": len(artists_agg),
             "artists": sorted_artists,
         }

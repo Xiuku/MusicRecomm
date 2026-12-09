@@ -32,23 +32,27 @@ async def get_style_hashtag_catalog(
 
 @router.get("/tags/artists")
 async def get_artists_by_style_hashtag(
-    tag: str = Query(..., description="Selected style hashtag, e.g. '#K-Pop' or '#粵語黃金經典'"),
-    limit: int = Query(default=48, ge=1, le=100),
+    tag: str = Query(..., description="Selected style hashtag, e.g. '#Vocaloid', '#J-Pop', '#K-Pop'"),
+    limit: int = Query(default=2000, ge=1, le=5000),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Return artists in the selected `#標籤` style along with each artist's most-viewed album cover."""
+    """Return artists / P主s in the selected `#標籤` style along with each creator's most-viewed album cover."""
     return await DisambiguationService.list_artists_by_style_tag(db=db, tag_query=tag, limit=limit)
 
 
 @router.get("/disambiguate")
 async def disambiguate_search(
-    q: str = Query(default="", description="Track title, artist, album, or #hashtag query"),
+    q: str = Query(default="", description="Track title, artist, P主 alias, album, or #hashtag query"),
     artist_id: Optional[uuid.UUID] = Query(default=None, description="Optional exact artist UUID filter"),
+    include_producer_works: bool = Query(
+        default=False,
+        description="When true alongside artist_id, also include J-Pop/tie-in tracks composed by this P主",
+    ),
     include_unverified: bool = Query(
         default=True,
         description="Include unofficial/cover/remix/karaoke variants to demonstrate heuristic trust scoring",
     ),
-    limit: int = Query(default=60, ge=1, le=100),
+    limit: int = Query(default=80, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     """
@@ -62,6 +66,7 @@ async def disambiguate_search(
         db=db,
         query=q,
         artist_id=artist_id,
+        include_producer_works=include_producer_works,
         include_unverified=include_unverified,
         limit=limit,
     )

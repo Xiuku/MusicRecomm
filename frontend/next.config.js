@@ -19,6 +19,18 @@ const nextConfig = {
         protocol: "https",
         hostname: "i.scdn.co",
       },
+      {
+        protocol: "https",
+        hostname: "**.ytimg.com",
+      },
+      {
+        protocol: "https",
+        hostname: "static.vocadb.net",
+      },
+      {
+        protocol: "https",
+        hostname: "**.nimg.jp",
+      },
     ],
   },
 };
