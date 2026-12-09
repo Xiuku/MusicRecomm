@@ -75,6 +75,57 @@ interface StyleArtistItem {
   track_count: number;
 }
 
+interface HistorySnapshot {
+  __crowdsonic: true;
+  view: "search" | "linkfire";
+  q: string;
+  isBrowseOpen: boolean;
+  browseTag: StyleTagItem | null;
+  artistId: string | null;
+  trackId: string;
+  searchScrollTop?: number;
+}
+
+const MAX_CARD_CACHE_ENTRIES = 150;
+
+const buildHistoryUrl = (snap: HistorySnapshot): string => {
+  const pathname = typeof window !== "undefined" ? window.location.pathname : "/";
+  if (snap.view === "linkfire" && snap.trackId) {
+    return `${pathname}?track=${encodeURIComponent(snap.trackId)}`;
+  }
+  if (snap.isBrowseOpen) {
+    if (snap.browseTag) {
+      const cleanTag = snap.browseTag.tag.replace(/^#/, "");
+      return `${pathname}?browse=1&tag=${encodeURIComponent(cleanTag)}`;
+    }
+    return `${pathname}?browse=1`;
+  }
+  const trimmedQ = snap.q.trim();
+  if (trimmedQ) {
+    const params = new URLSearchParams({ q: trimmedQ });
+    if (snap.artistId) {
+      params.set("artist", snap.artistId);
+    }
+    return `${pathname}?${params.toString()}`;
+  }
+  return pathname;
+};
+
+const areSnapshotsEquivalent = (
+  a?: HistorySnapshot | null,
+  b?: HistorySnapshot | null
+): boolean => {
+  if (!a || !b) return false;
+  return (
+    a.view === b.view &&
+    a.q.trim() === b.q.trim() &&
+    a.isBrowseOpen === b.isBrowseOpen &&
+    (a.browseTag?.tag || null) === (b.browseTag?.tag || null) &&
+    (a.artistId || null) === (b.artistId || null) &&
+    (a.view === "linkfire" ? a.trackId : "") === (b.view === "linkfire" ? b.trackId : "")
+  );
+};
+
 const translateBadge = (badge?: string) => {
   if (!badge) return "官方正版音源";
   if (badge === "Canonical Studio Master") return "官方正版母帶";
@@ -151,12 +202,105 @@ export default function CrowdSonicSingleScreenApp() {
     tiers: Record<string, ProgressiveRecommendationItem[]>;
   }>({ tiers: { same_album: [], same_artist: [], same_genre: [] } });
 
-  // 前端卡片快取與最新請求追蹤 (避免重複請求與快速切換競態條件)
+  // 前端卡片快取與最新請求追蹤 (避免重複請求與快速切換競態條件，上限 150 筆確保低記憶體佔用)
   const cardCacheRef = useRef<Record<string, LinkfireCardData>>({});
   const latestTrackReqRef = useRef<string>("");
   const linkfireScrollRef = useRef<HTMLDivElement | null>(null);
+  const searchScrollRef = useRef<HTMLElement | null>(null);
   const initialUrlTrackIdRef = useRef<string | null>(null);
   const recordedInitialUrlTrackRef = useRef<boolean>(false);
+
+  // 方案 A：History API 同步旗標與防抖計時器（避免 popstate 還原時重複 pushState 與打字塞爆歷史堆疊）
+  const isRestoringHistoryRef = useRef<boolean>(false);
+  const searchHistoryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingTypedQueryRef = useRef<string | null>(null);
+  const pendingUrlBrowseTagRef = useRef<string | null>(null);
+  const pendingSearchScrollTopRef = useRef<number | null>(null);
+  const selectedTrackIdRef = useRef<string>("");
+  const loadedBrowseTagRef = useRef<string | null>(null);
+  const browseArtistsCountRef = useRef<number>(0);
+  const styleTagsRef = useRef<StyleTagItem[]>([]);
+
+  const saveCardToCache = useCallback((trackId: string, cardData: LinkfireCardData) => {
+    const cache = cardCacheRef.current;
+    if (!cache[trackId]) {
+      const keys = Object.keys(cache);
+      if (keys.length >= MAX_CARD_CACHE_ENTRIES) {
+        delete cache[keys[0]];
+      }
+    }
+    cache[trackId] = cardData;
+  }, []);
+
+  useEffect(() => {
+    selectedTrackIdRef.current = selectedTrackId;
+  }, [selectedTrackId]);
+
+  const commitHistorySnapshot = useCallback(
+    (nextSnap: HistorySnapshot, mode: "push" | "replace" = "push") => {
+      if (typeof window === "undefined" || isRestoringHistoryRef.current) return;
+
+      const prevState = (window.history.state?.__crowdsonic
+        ? window.history.state
+        : null) as HistorySnapshot | null;
+
+      let effectiveMode = mode;
+      if (effectiveMode === "push" && areSnapshotsEquivalent(prevState, nextSnap)) {
+        effectiveMode = "replace";
+      }
+
+      if (effectiveMode === "push") {
+        // 離開搜尋列表前，先將當前捲動高度寫回上一筆 history.state，讓瀏覽器按「上一頁」時能原地還原滾動位置
+        if (prevState && prevState.view === "search" && searchScrollRef.current) {
+          window.history.replaceState(
+            {
+              ...prevState,
+              searchScrollTop: Math.round(searchScrollRef.current.scrollTop),
+            },
+            "",
+            window.location.href
+          );
+        }
+        window.history.pushState(nextSnap, "", buildHistoryUrl(nextSnap));
+      } else {
+        window.history.replaceState(nextSnap, "", buildHistoryUrl(nextSnap));
+      }
+    },
+    []
+  );
+
+  const flushPendingSearchHistory = useCallback(() => {
+    if (searchHistoryTimerRef.current) {
+      clearTimeout(searchHistoryTimerRef.current);
+      searchHistoryTimerRef.current = null;
+    }
+    if (pendingTypedQueryRef.current === null || typeof window === "undefined") return;
+    const typedQ = pendingTypedQueryRef.current;
+    pendingTypedQueryRef.current = null;
+
+    const prevState = (window.history.state?.__crowdsonic
+      ? window.history.state
+      : null) as HistorySnapshot | null;
+    const shouldPushNewSearchEntry =
+      !prevState ||
+      prevState.view !== "search" ||
+      prevState.isBrowseOpen ||
+      Boolean(prevState.artistId) ||
+      (!prevState.q.trim() && Boolean(typedQ.trim()));
+
+    commitHistorySnapshot(
+      {
+        __crowdsonic: true,
+        view: "search",
+        q: typedQ,
+        isBrowseOpen: false,
+        browseTag: null,
+        artistId: null,
+        trackId: "",
+      },
+      shouldPushNewSearchEntry ? "push" : "replace"
+    );
+  }, [commitHistorySnapshot]);
 
   // 判斷目前是否為「已登入且憑證有效之正式會員帳號」（不包括體驗帳號與憑證已過期帳號）
   const isRealLoggedInMember = Boolean(
@@ -299,18 +443,44 @@ export default function CrowdSonicSingleScreenApp() {
 
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
-      const urlTrackId = params.get("track")?.trim();
+      if (params.has("oauth_connected")) {
+        params.delete("oauth_connected");
+      }
+      const urlTrackId = params.get("track")?.trim() || "";
+      const urlQuery = params.get("q") || "";
+      const urlArtistId = params.get("artist")?.trim() || null;
+      const urlBrowse = params.get("browse") === "1";
+      const urlTag = params.get("tag")?.trim() || null;
+
       if (urlTrackId) {
         initialUrlTrackIdRef.current = urlTrackId;
         setSelectedTrackId(urlTrackId);
         setCurrentView("linkfire");
+      } else {
+        if (urlQuery) setSearchQuery(urlQuery);
+        if (urlArtistId) setSelectedBrowseArtistId(urlArtistId);
+        if (urlBrowse) {
+          setIsBrowseOpen(true);
+          if (urlTag) {
+            pendingUrlBrowseTagRef.current = urlTag;
+          }
+        }
       }
-      if (window.location.search.includes("oauth_connected=")) {
-        params.delete("oauth_connected");
-        const remaining = params.toString();
-        const cleanUrl = remaining ? `${window.location.pathname}?${remaining}` : window.location.pathname;
-        window.history.replaceState({}, "", cleanUrl);
-      }
+
+      const existingState = window.history.state?.__crowdsonic
+        ? (window.history.state as HistorySnapshot)
+        : null;
+      const initialSnap: HistorySnapshot = existingState || {
+        __crowdsonic: true,
+        view: urlTrackId ? "linkfire" : "search",
+        q: urlQuery,
+        isBrowseOpen: !urlTrackId && urlBrowse,
+        browseTag: null,
+        artistId: urlArtistId,
+        trackId: urlTrackId,
+        searchScrollTop: 0,
+      };
+      window.history.replaceState(initialSnap, "", buildHistoryUrl(initialSnap));
     }
   }, [upsertKnownAccount]);
 
@@ -474,54 +644,168 @@ export default function CrowdSonicSingleScreenApp() {
     }
   };
 
-  const fetchStyleTags = useCallback(async () => {
-    try {
-      const resp = await fetch(`${API_BASE_URL}/search/tags`);
-      if (!resp.ok) return;
-      const data = await resp.json();
-      setStyleTags(data.tags || []);
-    } catch (err) {
-      console.error("無法載入風格標籤清單:", err);
+  const loadBrowseArtistsForTag = useCallback(async (tagItem: StyleTagItem, force = false) => {
+    if (!force && loadedBrowseTagRef.current === tagItem.tag && browseArtistsCountRef.current > 0) {
+      return;
     }
-  }, []);
-
-  const handleToggleBrowse = () => {
-    setIsBrowseOpen((prev) => {
-      const next = !prev;
-      if (next && styleTags.length === 0) {
-        fetchStyleTags();
-      }
-      return next;
-    });
-  };
-
-  const handleSelectStyleTag = async (tagItem: StyleTagItem) => {
-    setSelectedBrowseTag(tagItem);
-    setBrowseCreatorFilter("");
-    setShowAllBrowseCreators(false);
     setBrowseLoading(true);
     setBrowseArtists([]);
+    browseArtistsCountRef.current = 0;
     try {
       const params = new URLSearchParams({ tag: tagItem.tag, limit: "2500" });
       const resp = await fetch(`${API_BASE_URL}/search/tags/artists?${params.toString()}`);
       if (!resp.ok) return;
       const data = await resp.json();
-      setBrowseArtists(data.artists || []);
+      const list: StyleArtistItem[] = data.artists || [];
+      loadedBrowseTagRef.current = tagItem.tag;
+      browseArtistsCountRef.current = list.length;
+      setBrowseArtists(list);
     } catch (err) {
       console.error("無法載入該曲風歌手列表:", err);
     } finally {
       setBrowseLoading(false);
     }
+  }, []);
+
+  const fetchStyleTags = useCallback(async () => {
+    try {
+      const resp = await fetch(`${API_BASE_URL}/search/tags`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const tags: StyleTagItem[] = data.tags || [];
+      styleTagsRef.current = tags;
+      setStyleTags(tags);
+
+      if (pendingUrlBrowseTagRef.current) {
+        const rawTarget = pendingUrlBrowseTagRef.current.replace(/^#/, "").toLowerCase();
+        pendingUrlBrowseTagRef.current = null;
+        const matched = tags.find(
+          (t) =>
+            t.tag.replace(/^#/, "").toLowerCase() === rawTarget ||
+            t.value.toLowerCase() === rawTarget
+        );
+        if (matched) {
+          setSelectedBrowseTag(matched);
+          loadBrowseArtistsForTag(matched);
+        }
+      }
+    } catch (err) {
+      console.error("無法載入風格標籤清單:", err);
+    }
+  }, [loadBrowseArtistsForTag]);
+
+  const handleToggleBrowse = () => {
+    flushPendingSearchHistory();
+    const next = !isBrowseOpen;
+    if (next && styleTags.length === 0) {
+      fetchStyleTags();
+    }
+    setIsBrowseOpen(next);
+    commitHistorySnapshot(
+      {
+        __crowdsonic: true,
+        view: "search",
+        q: searchQuery,
+        isBrowseOpen: next,
+        browseTag: selectedBrowseTag,
+        artistId: selectedBrowseArtistId,
+        trackId: "",
+        searchScrollTop: 0,
+      },
+      "push"
+    );
+  };
+
+  const handleSelectStyleTag = async (tagItem: StyleTagItem) => {
+    flushPendingSearchHistory();
+    setSelectedBrowseTag(tagItem);
+    setBrowseCreatorFilter("");
+    setShowAllBrowseCreators(false);
+    commitHistorySnapshot(
+      {
+        __crowdsonic: true,
+        view: "search",
+        q: searchQuery,
+        isBrowseOpen: true,
+        browseTag: tagItem,
+        artistId: selectedBrowseArtistId,
+        trackId: "",
+        searchScrollTop: 0,
+      },
+      "push"
+    );
+    await loadBrowseArtistsForTag(tagItem);
   };
 
   const handleSelectStyleArtist = (artist: StyleArtistItem) => {
+    flushPendingSearchHistory();
     const tagPrefix = selectedBrowseTag ? `${selectedBrowseTag.tag} ` : "";
+    const nextQuery = `${tagPrefix}${artist.artist_name}`;
     setSelectedBrowseArtistId(artist.artist_id);
-    setSearchQuery(`${tagPrefix}${artist.artist_name}`);
+    setSearchQuery(nextQuery);
     setIsBrowseOpen(false);
+    pendingSearchScrollTopRef.current = 0;
+    commitHistorySnapshot(
+      {
+        __crowdsonic: true,
+        view: "search",
+        q: nextQuery,
+        isBrowseOpen: false,
+        browseTag: selectedBrowseTag,
+        artistId: artist.artist_id,
+        trackId: "",
+        searchScrollTop: 0,
+      },
+      "push"
+    );
+  };
+
+  const handleSearchInputChange = (nextVal: string) => {
+    setSelectedBrowseArtistId(null);
+    setSearchQuery(nextVal);
+    if (isBrowseOpen) {
+      setIsBrowseOpen(false);
+    }
+    pendingTypedQueryRef.current = nextVal;
+    if (searchHistoryTimerRef.current) {
+      clearTimeout(searchHistoryTimerRef.current);
+    }
+    // 450ms 防抖：首次由空白首頁或標籤鎖定切入文字搜尋時 push 1 筆，後續打字修改皆使用 replaceState 不佔用歷史步數
+    searchHistoryTimerRef.current = setTimeout(() => {
+      flushPendingSearchHistory();
+    }, 450);
+  };
+
+  const handleClearSearchInput = () => {
+    if (searchHistoryTimerRef.current) {
+      clearTimeout(searchHistoryTimerRef.current);
+      searchHistoryTimerRef.current = null;
+    }
+    pendingTypedQueryRef.current = null;
+    setSelectedBrowseArtistId(null);
+    setSearchQuery("");
+    pendingSearchScrollTopRef.current = 0;
+    commitHistorySnapshot(
+      {
+        __crowdsonic: true,
+        view: "search",
+        q: "",
+        isBrowseOpen: false,
+        browseTag: null,
+        artistId: null,
+        trackId: "",
+        searchScrollTop: 0,
+      },
+      "push"
+    );
   };
 
   const handleResetToHome = useCallback(() => {
+    if (searchHistoryTimerRef.current) {
+      clearTimeout(searchHistoryTimerRef.current);
+      searchHistoryTimerRef.current = null;
+    }
+    pendingTypedQueryRef.current = null;
     initialUrlTrackIdRef.current = null;
     setCurrentView("search");
     setSearchQuery("");
@@ -531,10 +815,38 @@ export default function CrowdSonicSingleScreenApp() {
     setShowAllBrowseCreators(false);
     setIsBrowseOpen(false);
     setIsSidebarOpen(false);
-    if (typeof window !== "undefined" && window.location.search) {
-      window.history.replaceState({}, "", window.location.pathname);
-    }
-  }, []);
+    pendingSearchScrollTopRef.current = 0;
+    commitHistorySnapshot(
+      {
+        __crowdsonic: true,
+        view: "search",
+        q: "",
+        isBrowseOpen: false,
+        browseTag: null,
+        artistId: null,
+        trackId: "",
+        searchScrollTop: 0,
+      },
+      "push"
+    );
+  }, [commitHistorySnapshot]);
+
+  const handleReturnFromLinkfireToSearch = () => {
+    setCurrentView("search");
+    commitHistorySnapshot(
+      {
+        __crowdsonic: true,
+        view: "search",
+        q: searchQuery,
+        isBrowseOpen: false,
+        browseTag: selectedBrowseTag,
+        artistId: selectedBrowseArtistId,
+        trackId: "",
+        searchScrollTop: searchScrollRef.current?.scrollTop || 0,
+      },
+      "push"
+    );
+  };
 
   const openTrackInNewTab = useCallback((trackId: string) => {
     if (typeof window === "undefined") return;
@@ -591,7 +903,7 @@ export default function CrowdSonicSingleScreenApp() {
           .then(async (cardResp) => {
             if (!cardResp.ok) return;
             const cardData: LinkfireCardData = await cardResp.json();
-            cardCacheRef.current[trackId] = cardData;
+            saveCardToCache(trackId, cardData);
             if (latestTrackReqRef.current === trackId) {
               setLinkfireCard(cardData);
             }
@@ -659,6 +971,95 @@ export default function CrowdSonicSingleScreenApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTrackId]);
 
+  // 搜尋視圖掛載或由上一頁返回時，自動還原先前儲存的列表捲動位置
+  useEffect(() => {
+    if (currentView !== "search" || pendingSearchScrollTopRef.current === null) return;
+    const targetTop = pendingSearchScrollTopRef.current;
+    pendingSearchScrollTopRef.current = null;
+    requestAnimationFrame(() => {
+      if (searchScrollRef.current) {
+        searchScrollRef.current.scrollTop = targetTop;
+      }
+    });
+  }, [currentView, isBrowseOpen, disambiguatedList.length]);
+
+  // 方案 A 核心：監聽瀏覽器「上一頁 / 下一頁」（含滑鼠側鍵）popstate 事件並以 0ms 記憶體快取還原畫面
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const handlePopState = (e: PopStateEvent) => {
+      if (searchHistoryTimerRef.current) {
+        clearTimeout(searchHistoryTimerRef.current);
+        searchHistoryTimerRef.current = null;
+      }
+      pendingTypedQueryRef.current = null;
+      isRestoringHistoryRef.current = true;
+
+      let snap: HistorySnapshot;
+      if (e.state && e.state.__crowdsonic) {
+        snap = e.state as HistorySnapshot;
+      } else {
+        const params = new URLSearchParams(window.location.search);
+        const uTrack = params.get("track")?.trim() || "";
+        const uQ = params.get("q") || "";
+        const uArtist = params.get("artist")?.trim() || null;
+        const uBrowse = params.get("browse") === "1";
+        const uTagRaw = params.get("tag")?.trim() || null;
+        const matchedTag = uTagRaw
+          ? styleTagsRef.current.find(
+              (t) =>
+                t.tag.replace(/^#/, "").toLowerCase() === uTagRaw.replace(/^#/, "").toLowerCase()
+            ) || null
+          : null;
+        snap = {
+          __crowdsonic: true,
+          view: uTrack ? "linkfire" : "search",
+          q: uQ,
+          isBrowseOpen: !uTrack && uBrowse,
+          browseTag: matchedTag,
+          artistId: uArtist,
+          trackId: uTrack,
+          searchScrollTop: 0,
+        };
+      }
+
+      setIsSidebarOpen(false);
+      setCurrentView(snap.view);
+      setSearchQuery(snap.q);
+      setIsBrowseOpen(snap.isBrowseOpen);
+      setSelectedBrowseTag(snap.browseTag);
+      setSelectedBrowseArtistId(snap.artistId);
+      setBrowseCreatorFilter("");
+      setShowAllBrowseCreators(false);
+
+      if (snap.isBrowseOpen && snap.browseTag) {
+        loadBrowseArtistsForTag(snap.browseTag);
+      }
+
+      if (snap.view === "linkfire" && snap.trackId) {
+        if (cardCacheRef.current[snap.trackId]) {
+          setLinkfireCard(cardCacheRef.current[snap.trackId]);
+          setCardLoading(false);
+        }
+        if (snap.trackId === selectedTrackIdRef.current) {
+          fetchTrackCardAndRecommendations(snap.trackId);
+        } else {
+          setSelectedTrackId(snap.trackId);
+        }
+        linkfireScrollRef.current?.scrollTo({ top: 0 });
+      } else if (snap.view === "search") {
+        pendingSearchScrollTopRef.current = snap.searchScrollTop ?? 0;
+      }
+
+      queueMicrotask(() => {
+        isRestoringHistoryRef.current = false;
+      });
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [loadBrowseArtistsForTag, fetchTrackCardAndRecommendations]);
+
   // 利用搜尋或推薦清單現有資料建立即時樂觀卡片 (0ms 切換零等待)，同時背景補齊完整串流連結
   const buildOptimisticCard = (
     item: DisambiguatedTrack | ProgressiveRecommendationItem | LibraryTrackItem
@@ -712,6 +1113,20 @@ export default function CrowdSonicSingleScreenApp() {
     trackId: string,
     previewMeta?: DisambiguatedTrack | ProgressiveRecommendationItem | LibraryTrackItem
   ) => {
+    flushPendingSearchHistory();
+    commitHistorySnapshot(
+      {
+        __crowdsonic: true,
+        view: "linkfire",
+        q: searchQuery,
+        isBrowseOpen: false,
+        browseTag: selectedBrowseTag,
+        artistId: selectedBrowseArtistId,
+        trackId,
+      },
+      "push"
+    );
+
     setCurrentView("linkfire");
     setActiveTier("same_album");
     linkfireScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
@@ -743,7 +1158,7 @@ export default function CrowdSonicSingleScreenApp() {
     fetch(`${API_BASE_URL}/tracks/${trackId}/links`)
       .then(async (r) => {
         if (r.ok) {
-          cardCacheRef.current[trackId] = await r.json();
+          saveCardToCache(trackId, await r.json());
         }
       })
       .catch(() => { });
@@ -906,7 +1321,7 @@ export default function CrowdSonicSingleScreenApp() {
           {currentView === "linkfire" && (
             <button
               type="button"
-              onClick={() => setCurrentView("search")}
+              onClick={handleReturnFromLinkfireToSearch}
               className="flex items-center gap-1.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 px-3.5 py-1.5 text-xs font-semibold text-slate-200 transition"
             >
               <span>返回搜尋</span>
@@ -932,7 +1347,10 @@ export default function CrowdSonicSingleScreenApp() {
 
       {/* 畫面 1：搜尋主畫面 */}
       {currentView === "search" && (
-        <main className="relative z-10 h-[calc(100vh-61px)] overflow-y-auto px-4 py-8">
+        <main
+          ref={searchScrollRef}
+          className="relative z-10 h-[calc(100vh-61px)] overflow-y-auto px-4 py-8"
+        >
           <div className="mx-auto max-w-4xl">
             <div className="text-center mb-7">
               <span className="inline-block rounded-full bg-emerald-500/15 border border-emerald-500/30 px-3.5 py-1 text-xs font-medium text-emerald-300 mb-3">
@@ -951,13 +1369,7 @@ export default function CrowdSonicSingleScreenApp() {
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => {
-                    setSelectedBrowseArtistId(null);
-                    setSearchQuery(e.target.value);
-                    if (isBrowseOpen) {
-                      setIsBrowseOpen(false);
-                    }
-                  }}
+                  onChange={(e) => handleSearchInputChange(e.target.value)}
                   placeholder="輸入歌曲名稱、藝人、專輯或 #標籤..."
                   className="w-full rounded-2xl border border-white/15 bg-slate-900/90 px-5 py-4 pr-36 text-sm text-white placeholder-slate-500 shadow-2xl focus:border-emerald-400 focus:outline-none"
                 />
@@ -966,10 +1378,7 @@ export default function CrowdSonicSingleScreenApp() {
                   {searchQuery && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedBrowseArtistId(null);
-                        setSearchQuery("");
-                      }}
+                      onClick={handleClearSearchInput}
                       className="rounded-xl bg-white/10 hover:bg-white/20 px-2.5 py-2 text-xs text-slate-200 transition"
                     >
                       清除
@@ -1005,7 +1414,24 @@ export default function CrowdSonicSingleScreenApp() {
                     {selectedBrowseTag && searchQuery.includes(selectedBrowseTag.tag) && (
                       <button
                         type="button"
-                        onClick={() => setIsBrowseOpen(true)}
+                        onClick={() => {
+                          flushPendingSearchHistory();
+                          setIsBrowseOpen(true);
+                          loadBrowseArtistsForTag(selectedBrowseTag);
+                          commitHistorySnapshot(
+                            {
+                              __crowdsonic: true,
+                              view: "search",
+                              q: searchQuery,
+                              isBrowseOpen: true,
+                              browseTag: selectedBrowseTag,
+                              artistId: selectedBrowseArtistId,
+                              trackId: "",
+                              searchScrollTop: 0,
+                            },
+                            "push"
+                          );
+                        }}
                         className="rounded-full border border-white/20 bg-white/[0.08] hover:bg-white/[0.15] backdrop-blur-md px-3 py-1 text-[11px] font-semibold text-emerald-300 transition"
                       >
                         ← 返回「{selectedBrowseTag.tag}」
@@ -1034,7 +1460,21 @@ export default function CrowdSonicSingleScreenApp() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => setIsBrowseOpen(false)}
+                        onClick={() => {
+                          setIsBrowseOpen(false);
+                          commitHistorySnapshot(
+                            {
+                              __crowdsonic: true,
+                              view: "search",
+                              q: searchQuery,
+                              isBrowseOpen: false,
+                              browseTag: selectedBrowseTag,
+                              artistId: selectedBrowseArtistId,
+                              trackId: "",
+                            },
+                            "push"
+                          );
+                        }}
                         className="shrink-0 rounded-xl border border-white/15 bg-white/5 hover:bg-white/15 px-3 py-1.5 text-xs text-slate-300 transition"
                       >
                         返回音源列表
@@ -1083,9 +1523,24 @@ export default function CrowdSonicSingleScreenApp() {
                         <button
                           type="button"
                           onClick={() => {
+                            loadedBrowseTagRef.current = null;
+                            browseArtistsCountRef.current = 0;
                             setSelectedBrowseTag(null);
                             setBrowseCreatorFilter("");
+                            setShowAllBrowseCreators(false);
                             setBrowseArtists([]);
+                            commitHistorySnapshot(
+                              {
+                                __crowdsonic: true,
+                                view: "search",
+                                q: searchQuery,
+                                isBrowseOpen: true,
+                                browseTag: null,
+                                artistId: null,
+                                trackId: "",
+                              },
+                              "push"
+                            );
                           }}
                           className="rounded-xl border border-white/20 bg-white/10 hover:bg-white/20 backdrop-blur-md px-3 py-1.5 text-xs font-semibold text-white transition"
                         >
@@ -1125,9 +1580,24 @@ export default function CrowdSonicSingleScreenApp() {
                         <button
                           type="button"
                           onClick={() => {
+                            const tagQ = selectedBrowseTag.tag;
                             setSelectedBrowseArtistId(null);
-                            setSearchQuery(selectedBrowseTag.tag);
+                            setSearchQuery(tagQ);
                             setIsBrowseOpen(false);
+                            pendingSearchScrollTopRef.current = 0;
+                            commitHistorySnapshot(
+                              {
+                                __crowdsonic: true,
+                                view: "search",
+                                q: tagQ,
+                                isBrowseOpen: false,
+                                browseTag: selectedBrowseTag,
+                                artistId: null,
+                                trackId: "",
+                                searchScrollTop: 0,
+                              },
+                              "push"
+                            );
                           }}
                           className="rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3.5 py-1.5 text-xs font-semibold text-emerald-300 transition"
                         >
@@ -1308,8 +1778,25 @@ export default function CrowdSonicSingleScreenApp() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
+                            flushPendingSearchHistory();
+                            const nextTagQ = `#${item.subgenre || item.genre}`;
                             setSelectedBrowseArtistId(null);
-                            setSearchQuery(`#${item.subgenre || item.genre}`);
+                            setSelectedBrowseTag(null);
+                            setSearchQuery(nextTagQ);
+                            pendingSearchScrollTopRef.current = 0;
+                            commitHistorySnapshot(
+                              {
+                                __crowdsonic: true,
+                                view: "search",
+                                q: nextTagQ,
+                                isBrowseOpen: false,
+                                browseTag: null,
+                                artistId: null,
+                                trackId: "",
+                                searchScrollTop: 0,
+                              },
+                              "push"
+                            );
                           }}
                           title="點擊依此 #標籤篩選"
                           className="truncate rounded-md bg-white/5 hover:bg-emerald-500/20 hover:text-emerald-300 px-2 py-0.5 text-[11px] text-slate-300 transition"
