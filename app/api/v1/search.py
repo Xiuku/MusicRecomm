@@ -52,6 +52,10 @@ async def disambiguate_search(
         default=True,
         description="Include unofficial/cover/remix/karaoke variants to demonstrate heuristic trust scoring",
     ),
+    sort_by: str = Query(
+        default="popular",
+        description="Track sort order: 'newest' (最新), 'popular' (熱門), or 'oldest' (最早)",
+    ),
     limit: int = Query(default=80, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
@@ -60,7 +64,7 @@ async def disambiguate_search(
     - Verified official artist channel / Topic channel: `+50`
     - High view/stream counts: `+20 * log10(views)`
     - Noise pattern penalty (`['cover', 'remix', 'playlist', 'reaction', 'karaoke']`): `-40`
-    Returns canonical track record with the highest crowd trust score.
+    Supports sorting by `popular` (default), `newest`, or `oldest`.
     """
     return await DisambiguationService.disambiguate_search(
         db=db,
@@ -68,6 +72,7 @@ async def disambiguate_search(
         artist_id=artist_id,
         include_producer_works=include_producer_works,
         include_unverified=include_unverified,
+        sort_by=sort_by,
         limit=limit,
     )
 

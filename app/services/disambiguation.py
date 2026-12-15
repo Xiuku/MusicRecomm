@@ -478,6 +478,22 @@ class DisambiguationService:
                 stmt = stmt.where(or_(*(cls._build_single_variant_clause(v) for v in variants)))
         return stmt
 
+    @staticmethod
+    def _apply_sql_sort_order(stmt, sort_by: str):
+        if sort_by == "newest":
+            return stmt.order_by(
+                Track.release_year.desc().nulls_last(),
+                Track.crowd_trust_score.desc(),
+                Track.view_count.desc(),
+            )
+        if sort_by == "oldest":
+            return stmt.order_by(
+                Track.release_year.asc().nulls_last(),
+                Track.crowd_trust_score.desc(),
+                Track.view_count.desc(),
+            )
+        return stmt.order_by(Track.crowd_trust_score.desc(), Track.view_count.desc())
+
     @classmethod
     async def _query_spotify_candidates(
         cls,
@@ -486,6 +502,7 @@ class DisambiguationService:
         limit: int,
         artist_id: Optional[uuid.UUID] = None,
         include_producer_works: bool = False,
+        sort_by: str = "popular",
     ) -> List[Track]:
         async with AsyncSessionLocal() as session:
             stmt = (
@@ -498,7 +515,7 @@ class DisambiguationService:
             stmt = cls._apply_tag_and_text_filters(
                 stmt, tag_tokens, cleaned_query, artist_id, include_producer_works
             )
-            stmt = stmt.order_by(Track.crowd_trust_score.desc()).limit(limit)
+            stmt = cls._apply_sql_sort_order(stmt, sort_by).limit(limit)
             res = await session.execute(stmt)
             return list(res.scalars().all())
 
@@ -510,6 +527,7 @@ class DisambiguationService:
         limit: int,
         artist_id: Optional[uuid.UUID] = None,
         include_producer_works: bool = False,
+        sort_by: str = "popular",
     ) -> List[Track]:
         async with AsyncSessionLocal() as session:
             stmt = (
@@ -527,7 +545,7 @@ class DisambiguationService:
             stmt = cls._apply_tag_and_text_filters(
                 stmt, tag_tokens, cleaned_query, artist_id, include_producer_works
             )
-            stmt = stmt.order_by(Track.crowd_trust_score.desc()).limit(limit)
+            stmt = cls._apply_sql_sort_order(stmt, sort_by).limit(limit)
             res = await session.execute(stmt)
             return list(res.scalars().all())
 
@@ -540,12 +558,14 @@ class DisambiguationService:
         limit: int = 80,
         artist_id: Optional[uuid.UUID] = None,
         include_producer_works: bool = False,
+        sort_by: str = "popular",
     ) -> Dict[str, Any]:
         """
         Query Spotify and YouTube Music search endpoints simultaneously via `asyncio.gather`,
         supporting `#hashtag` style filtering + P主 alias & composer/tie-in resolution + free-text queries,
-        and return canonical track records ranked by crowd trust score.
+        and return canonical track records ordered by `popular` (熱門), `newest` (最新), or `oldest` (最早).
         """
+        normalized_sort = sort_by if sort_by in ("popular", "newest", "oldest") else "popular"
         tag_tokens, free_text = parse_hashtags_and_text(query)
         cleaned = free_text.strip()
         base_token = re.sub(
@@ -559,10 +579,10 @@ class DisambiguationService:
         # Query Spotify and YouTube Music candidate pools simultaneously
         spotify_pool, yt_pool = await asyncio.gather(
             cls._query_spotify_candidates(
-                tag_tokens, effective_query, limit * 2, artist_id, include_producer_works
+                tag_tokens, effective_query, limit * 2, artist_id, include_producer_works, normalized_sort
             ),
             cls._query_youtube_music_candidates(
-                tag_tokens, effective_query, limit * 2, artist_id, include_producer_works
+                tag_tokens, effective_query, limit * 2, artist_id, include_producer_works, normalized_sort
             ),
         )
 
@@ -594,6 +614,7 @@ class DisambiguationService:
                     "title": t.title,
                     "artist_name": t.artist.name if t.artist else "Unknown Artist",
                     "album_title": t.album.title if t.album else "Unknown Album",
+                    "release_year": t.release_year,
                     "genre": t.genre,
                     "subgenre": t.subgenre,
                     "version_tag": t.version_tag,
@@ -610,14 +631,36 @@ class DisambiguationService:
                 }
             )
 
-        ranked_items.sort(
-            key=lambda item: item["trust_metrics"]["crowd_trust_score"],
-            reverse=True,
-        )
+        if normalized_sort == "newest":
+            ranked_items.sort(
+                key=lambda item: (
+                    item.get("release_year") or 0,
+                    item["trust_metrics"]["crowd_trust_score"],
+                    item.get("view_count") or 0,
+                ),
+                reverse=True,
+            )
+        elif normalized_sort == "oldest":
+            ranked_items.sort(
+                key=lambda item: (
+                    item.get("release_year") if item.get("release_year") is not None else 9999,
+                    -item["trust_metrics"]["crowd_trust_score"],
+                    -(item.get("view_count") or 0),
+                )
+            )
+        else:
+            ranked_items.sort(
+                key=lambda item: (
+                    item["trust_metrics"]["crowd_trust_score"],
+                    item.get("view_count") or 0,
+                ),
+                reverse=True,
+            )
         sliced = ranked_items[:limit]
 
         return {
             "query": query,
+            "sort_by": normalized_sort,
             "total_candidates": len(sliced),
             "canonical_stream": sliced[0] if sliced else None,
             "alternative_streams": sliced[1:] if len(sliced) > 1 else [],

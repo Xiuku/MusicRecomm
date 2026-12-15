@@ -19,11 +19,14 @@ interface StoredAccountSession {
   isDemo: boolean;
 }
 
+type TrackSortOption = "newest" | "popular" | "oldest";
+
 interface DisambiguatedTrack {
   track_id: string;
   title: string;
   artist_name: string;
   album_title: string;
+  release_year?: number;
   genre: string;
   subgenre: string;
   version_tag: string;
@@ -83,6 +86,7 @@ interface HistorySnapshot {
   browseTag: StyleTagItem | null;
   artistId: string | null;
   trackId: string;
+  sortBy?: TrackSortOption;
   searchScrollTop?: number;
 }
 
@@ -100,15 +104,19 @@ const buildHistoryUrl = (snap: HistorySnapshot): string => {
     }
     return `${pathname}?browse=1`;
   }
+  const params = new URLSearchParams();
   const trimmedQ = snap.q.trim();
   if (trimmedQ) {
-    const params = new URLSearchParams({ q: trimmedQ });
+    params.set("q", trimmedQ);
     if (snap.artistId) {
       params.set("artist", snap.artistId);
     }
-    return `${pathname}?${params.toString()}`;
   }
-  return pathname;
+  if (snap.sortBy && snap.sortBy !== "popular") {
+    params.set("sort", snap.sortBy);
+  }
+  const qs = params.toString();
+  return qs ? `${pathname}?${qs}` : pathname;
 };
 
 const areSnapshotsEquivalent = (
@@ -122,6 +130,7 @@ const areSnapshotsEquivalent = (
     a.isBrowseOpen === b.isBrowseOpen &&
     (a.browseTag?.tag || null) === (b.browseTag?.tag || null) &&
     (a.artistId || null) === (b.artistId || null) &&
+    (a.sortBy || "popular") === (b.sortBy || "popular") &&
     (a.view === "linkfire" ? a.trackId : "") === (b.view === "linkfire" ? b.trackId : "")
   );
 };
@@ -174,6 +183,7 @@ export default function CrowdSonicSingleScreenApp() {
 
   // 1. 搜尋畫面與 #標籤玻璃框瀏覽狀態
   const [searchQuery, setSearchQuery] = useState("");
+  const [trackSortBy, setTrackSortBy] = useState<TrackSortOption>("popular");
   const [includeUnverified, setIncludeUnverified] = useState(false);
   const [disambiguatedList, setDisambiguatedList] = useState<DisambiguatedTrack[]>([]);
   const [isBrowseOpen, setIsBrowseOpen] = useState(false);
@@ -220,6 +230,7 @@ export default function CrowdSonicSingleScreenApp() {
   const loadedBrowseTagRef = useRef<string | null>(null);
   const browseArtistsCountRef = useRef<number>(0);
   const styleTagsRef = useRef<StyleTagItem[]>([]);
+  const trackSortByRef = useRef<TrackSortOption>("popular");
 
   const saveCardToCache = useCallback((trackId: string, cardData: LinkfireCardData) => {
     const cache = cardCacheRef.current;
@@ -236,9 +247,18 @@ export default function CrowdSonicSingleScreenApp() {
     selectedTrackIdRef.current = selectedTrackId;
   }, [selectedTrackId]);
 
+  useEffect(() => {
+    trackSortByRef.current = trackSortBy;
+  }, [trackSortBy]);
+
   const commitHistorySnapshot = useCallback(
-    (nextSnap: HistorySnapshot, mode: "push" | "replace" = "push") => {
+    (rawSnap: HistorySnapshot, mode: "push" | "replace" = "push") => {
       if (typeof window === "undefined" || isRestoringHistoryRef.current) return;
+
+      const nextSnap: HistorySnapshot = {
+        ...rawSnap,
+        sortBy: rawSnap.sortBy ?? trackSortByRef.current,
+      };
 
       const prevState = (window.history.state?.__crowdsonic
         ? window.history.state
@@ -451,7 +471,13 @@ export default function CrowdSonicSingleScreenApp() {
       const urlArtistId = params.get("artist")?.trim() || null;
       const urlBrowse = params.get("browse") === "1";
       const urlTag = params.get("tag")?.trim() || null;
+      const rawSort = params.get("sort")?.trim();
+      const urlSort: TrackSortOption =
+        rawSort === "newest" || rawSort === "oldest" || rawSort === "popular"
+          ? rawSort
+          : "popular";
 
+      setTrackSortBy(urlSort);
       if (urlTrackId) {
         initialUrlTrackIdRef.current = urlTrackId;
         setSelectedTrackId(urlTrackId);
@@ -478,6 +504,7 @@ export default function CrowdSonicSingleScreenApp() {
         browseTag: null,
         artistId: urlArtistId,
         trackId: urlTrackId,
+        sortBy: urlSort,
         searchScrollTop: 0,
       };
       window.history.replaceState(initialSnap, "", buildHistoryUrl(initialSnap));
@@ -800,6 +827,27 @@ export default function CrowdSonicSingleScreenApp() {
     );
   };
 
+  const handleSelectTrackSort = (nextSort: TrackSortOption) => {
+    if (nextSort === trackSortBy) return;
+    flushPendingSearchHistory();
+    setTrackSortBy(nextSort);
+    pendingSearchScrollTopRef.current = 0;
+    commitHistorySnapshot(
+      {
+        __crowdsonic: true,
+        view: "search",
+        q: searchQuery,
+        isBrowseOpen: false,
+        browseTag: selectedBrowseTag,
+        artistId: selectedBrowseArtistId,
+        trackId: "",
+        sortBy: nextSort,
+        searchScrollTop: 0,
+      },
+      "push"
+    );
+  };
+
   const handleResetToHome = useCallback(() => {
     if (searchHistoryTimerRef.current) {
       clearTimeout(searchHistoryTimerRef.current);
@@ -809,6 +857,7 @@ export default function CrowdSonicSingleScreenApp() {
     initialUrlTrackIdRef.current = null;
     setCurrentView("search");
     setSearchQuery("");
+    setTrackSortBy("popular");
     setSelectedBrowseArtistId(null);
     setSelectedBrowseTag(null);
     setBrowseCreatorFilter("");
@@ -825,28 +874,12 @@ export default function CrowdSonicSingleScreenApp() {
         browseTag: null,
         artistId: null,
         trackId: "",
+        sortBy: "popular",
         searchScrollTop: 0,
       },
       "push"
     );
   }, [commitHistorySnapshot]);
-
-  const handleReturnFromLinkfireToSearch = () => {
-    setCurrentView("search");
-    commitHistorySnapshot(
-      {
-        __crowdsonic: true,
-        view: "search",
-        q: searchQuery,
-        isBrowseOpen: false,
-        browseTag: selectedBrowseTag,
-        artistId: selectedBrowseArtistId,
-        trackId: "",
-        searchScrollTop: searchScrollRef.current?.scrollTop || 0,
-      },
-      "push"
-    );
-  };
 
   const openTrackInNewTab = useCallback((trackId: string) => {
     if (typeof window === "undefined") return;
@@ -859,6 +892,7 @@ export default function CrowdSonicSingleScreenApp() {
       const params = new URLSearchParams({
         q: searchQuery,
         include_unverified: String(includeUnverified),
+        sort_by: trackSortBy,
         limit: selectedBrowseArtistId ? "350" : "120",
       });
       if (selectedBrowseArtistId) {
@@ -883,6 +917,7 @@ export default function CrowdSonicSingleScreenApp() {
     selectedBrowseArtistId,
     selectedBrowseTag,
     includeUnverified,
+    trackSortBy,
     selectedTrackId,
   ]);
 
@@ -1005,6 +1040,11 @@ export default function CrowdSonicSingleScreenApp() {
         const uArtist = params.get("artist")?.trim() || null;
         const uBrowse = params.get("browse") === "1";
         const uTagRaw = params.get("tag")?.trim() || null;
+        const uSortRaw = params.get("sort")?.trim();
+        const uSort: TrackSortOption =
+          uSortRaw === "newest" || uSortRaw === "oldest" || uSortRaw === "popular"
+            ? uSortRaw
+            : "popular";
         const matchedTag = uTagRaw
           ? styleTagsRef.current.find(
               (t) =>
@@ -1019,6 +1059,7 @@ export default function CrowdSonicSingleScreenApp() {
           browseTag: matchedTag,
           artistId: uArtist,
           trackId: uTrack,
+          sortBy: uSort,
           searchScrollTop: 0,
         };
       }
@@ -1026,6 +1067,7 @@ export default function CrowdSonicSingleScreenApp() {
       setIsSidebarOpen(false);
       setCurrentView(snap.view);
       setSearchQuery(snap.q);
+      setTrackSortBy(snap.sortBy || "popular");
       setIsBrowseOpen(snap.isBrowseOpen);
       setSelectedBrowseTag(snap.browseTag);
       setSelectedBrowseArtistId(snap.artistId);
@@ -1311,22 +1353,12 @@ export default function CrowdSonicSingleScreenApp() {
             type="button"
             onClick={handleResetToHome}
             title="回到主頁面並清空搜尋欄"
-            className="flex items-center gap-1.5 rounded-full bg-white/[0.04] hover:bg-white/15 border border-white/10 hover:border-emerald-400/40 px-3.5 py-1.5 transition cursor-pointer group"
+            className="ml-1 flex items-center gap-1.5 bg-transparent border-0 p-0 focus:outline-none transition cursor-pointer group"
           >
-            <span className="text-sm sm:text-base font-bold tracking-tight text-white group-hover:text-emerald-200 transition">
+            <span className="text-base font-bold tracking-tight text-white group-hover:text-emerald-200 transition">
               CrowdSonic <span className="text-emerald-400 font-normal text-xs">音樂探索</span>
             </span>
           </button>
-
-          {currentView === "linkfire" && (
-            <button
-              type="button"
-              onClick={handleReturnFromLinkfireToSearch}
-              className="flex items-center gap-1.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 px-3.5 py-1.5 text-xs font-semibold text-slate-200 transition"
-            >
-              <span>返回搜尋</span>
-            </button>
-          )}
         </div>
 
         <button
@@ -1399,16 +1431,48 @@ export default function CrowdSonicSingleScreenApp() {
               </div>
 
               {!isBrowseOpen && (
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-400">
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={includeUnverified}
-                      onChange={(e) => setIncludeUnverified(e.target.checked)}
-                      className="rounded border-white/20 bg-slate-900 text-emerald-500"
-                    />
-                    <span>同時顯示翻唱 / 倍速 / 伴奏等其他版本</span>
-                  </label>
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 px-1 text-xs text-slate-400">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div
+                      className="inline-flex items-center rounded-xl border border-white/15 bg-white/[0.05] p-0.5 backdrop-blur-md"
+                      role="group"
+                      aria-label="樂曲排序方式"
+                    >
+                      {(
+                        [
+                          { key: "newest", label: "最新" },
+                          { key: "popular", label: "熱門" },
+                          { key: "oldest", label: "最早" },
+                        ] as { key: TrackSortOption; label: string }[]
+                      ).map((opt) => {
+                        const active = trackSortBy === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => handleSelectTrackSort(opt.key)}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                              active
+                                ? "bg-emerald-400 text-slate-950 shadow"
+                                : "text-slate-300 hover:text-white hover:bg-white/10"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includeUnverified}
+                        onChange={(e) => setIncludeUnverified(e.target.checked)}
+                        className="rounded border-white/20 bg-slate-900 text-emerald-500"
+                      />
+                      <span>同時顯示翻唱 / 倍速 / 伴奏等其他版本</span>
+                    </label>
+                  </div>
 
                   <div className="flex flex-wrap items-center gap-2">
                     {selectedBrowseTag && searchQuery.includes(selectedBrowseTag.tag) && (
@@ -1754,7 +1818,7 @@ export default function CrowdSonicSingleScreenApp() {
                               : "bg-amber-500/25 text-amber-200 border border-amber-400/30"
                               }`}
                           >
-                            {idx === 0 && searchQuery.trim() !== ""
+                            {idx === 0 && searchQuery.trim() !== "" && trackSortBy === "popular"
                               ? "★ 首選正版音源"
                               : translateBadge(item.trust_metrics.trust_badge)}
                           </span>
@@ -1764,6 +1828,7 @@ export default function CrowdSonicSingleScreenApp() {
                           {item.title}
                         </h3>
                         <p className="text-xs text-slate-400 mt-0.5 line-clamp-1">
+                          {item.release_year ? `${item.release_year} · ` : ""}
                           {item.artist_name} · {item.album_title}
                         </p>
                         {item.version_tag && item.version_tag !== "Official Studio Master" && (
