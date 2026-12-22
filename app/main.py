@@ -11,7 +11,6 @@ from app.core.db_bootstrap import (
     ensure_postgresql_database_exists,
 )
 from app.services.catalog_expansion import (
-    CatalogExpansionService,
     start_catalog_scheduler_if_enabled,
     stop_catalog_scheduler,
 )
@@ -21,9 +20,7 @@ __all__ = ["app", "ensure_postgresql_database_exists"]
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 1. Self-contained PostgreSQL schema bootstrap (zero dependency on `scripts/`)
     await bootstrap_database_schema()
-    # 2. Start Track-1 daily quota-aware background catalog expansion scheduler
     start_catalog_scheduler_if_enabled()
     try:
         yield
@@ -36,9 +33,8 @@ app = FastAPI(
     version="1.1.0",
     description=(
         "Crowd Wisdom + LLM Music Recommendation & Multi-Streaming Platform Aggregation System "
-        "featuring Cloud-Ready Zero-Script Schema Bootstrap, Dual-Track Hybrid Catalog Expansion, "
-        "In-App Independent Platform OAuth Binding, Hierarchical Closed Progressive Recommendation, "
-        "Audio Stream Disambiguation, and Linkfire Cards with 15-Second Chorus Preview."
+        "featuring In-App Independent Platform OAuth Binding, Hierarchical Closed Progressive "
+        "Recommendation, Audio Stream Disambiguation, and Linkfire Cards with 15-Second Chorus Preview."
     ),
     lifespan=lifespan,
 )
@@ -63,12 +59,9 @@ async def health_check() -> Dict[str, Any]:
     return {
         "status": "healthy",
         "service": settings.PROJECT_NAME,
-        "catalog_expansion": CatalogExpansionService.get_quota_status(),
         "features": [
-            "zero_script_schema_bootstrap",
-            "dual_track_hybrid_catalog_expansion",
             "crowd_wisdom_llm_recommender",
-            "in_app_oauth_binding_httponly_cookie",
+            "in_app_oauth_binding_plan_b",
             "closed_hierarchical_progression_album_artist_subgenre",
             "audio_disambiguation_heuristic_trust",
             "linkfire_15s_chorus_preview",

@@ -1,12 +1,12 @@
 import uuid
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import get_optional_user
+from app.core.security import get_optional_user, sanitize_user_text
 from app.models.base import get_db
 from app.models.history import UserHistory
 from app.models.user import User
@@ -20,13 +20,6 @@ class CrowdVoteRequest(BaseModel):
     track_id: uuid.UUID
     vote_type: str
     previous_vote: Optional[str] = None
-
-
-class OnlineCatalogExpandRequest(BaseModel):
-    query: str = Field(..., min_length=2, max_length=120)
-    include_unverified: bool = False
-    sort_by: Literal["newest", "popular", "oldest"] = "popular"
-    limit: int = Field(default=120, ge=1, le=500)
 
 
 @router.get("/tags")
@@ -50,6 +43,8 @@ async def get_artists_by_style_hashtag(
 
 @router.get("/disambiguate")
 async def disambiguate_search(
+    request: Request,
+    background_tasks: BackgroundTasks,
     q: str = Query(default="", description="Track title, artist, P主 alias, album, or #hashtag query"),
     artist_id: Optional[uuid.UUID] = Query(default=None, description="Optional exact artist UUID filter"),
     include_producer_works: bool = Query(
@@ -64,17 +59,27 @@ async def disambiguate_search(
         default="popular",
         description="Track sort order: 'newest' (最新), 'popular' (熱門), or 'oldest' (最早)",
     ),
+    enter: bool = Query(
+        default=False,
+        description="True when user explicitly submits query with Enter key",
+    ),
+    record_search: bool = Query(
+        default=False,
+        description="True when settled query or tag selection should be recorded to user search history",
+    ),
     limit: int = Query(default=80, ge=1, le=500),
+    current_user: Optional[User] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     """
-    Query Spotify & YouTube Music candidates simultaneously and apply heuristic trust scoring:
-    - Verified official artist channel / Topic channel: `+50`
-    - High view/stream counts: `+20 * log10(views)`
-    - Noise pattern penalty (`['cover', 'remix', 'playlist', 'reaction', 'karaoke']`): `-40`
-    Supports sorting by `popular` (default), `newest`, or `oldest`.
+    Search and rank audio streams with crowd trust disambiguation.
+    - When `q` is empty on the main page, prioritizes similar-genre tracks & returns `recommended_genres`
+      tailored to the user's liked songs, recent searches, and recent browsing history.
+    - When `enter=True` on a sparse query, transparently resolves missing tracks in the background
+      without exposing any internal ingestion mechanics.
     """
-    return await DisambiguationService.disambiguate_search(
+    uid = current_user.id if current_user else None
+    result = await DisambiguationService.disambiguate_search(
         db=db,
         query=q,
         artist_id=artist_id,
@@ -82,63 +87,49 @@ async def disambiguate_search(
         include_unverified=include_unverified,
         sort_by=sort_by,
         limit=limit,
+        user_id=uid,
     )
 
-
-@router.get("/expansion-status")
-async def get_catalog_expansion_status() -> Dict[str, Any]:
-    """Return daily API quota guard counters and background scheduled sync status."""
-    return CatalogExpansionService.get_quota_status()
-
-
-@router.post("/expand")
-async def expand_catalog_by_user_query(
-    payload: OnlineCatalogExpandRequest,
-    request: Request,
-    background_tasks: BackgroundTasks,
-    current_user: Optional[User] = Depends(get_optional_user),
-    db: AsyncSession = Depends(get_db),
-) -> Dict[str, Any]:
-    """
-    Track 2 (Protected On-Demand Search Expansion):
-    Explicitly triggered by the user when searching for new/long-tail songs not yet in PostgreSQL.
-    Fetches from low-cost official metadata APIs first, deduplicates via `dedup_fingerprint`,
-    schedules background full-album hydration, and returns the updated disambiguated list.
-    """
-    client_key = (
-        f"user:{current_user.id}"
-        if current_user
-        else f"ip:{request.client.host if request.client else 'unknown'}"
-    )
-    expansion_summary = await CatalogExpansionService.expand_catalog_on_search(
-        db=db,
-        raw_query=payload.query,
-        client_identifier=client_key,
-    )
-
-    # Hydrate full album tracklists in the background for up to 3 newly discovered albums
-    for new_tid in (expansion_summary.get("new_track_ids") or [])[:3]:
-        background_tasks.add_task(
-            CatalogExpansionService.hydrate_album_for_track_background,
-            new_tid,
+    clean_q = sanitize_user_text(q, max_length=100, default="").strip()
+    if enter and len(clean_q) >= 2 and artist_id is None and result["total_candidates"] < 3:
+        client_key = (
+            f"user:{uid}"
+            if uid
+            else f"ip:{request.client.host if request.client else 'unknown'}"
         )
+        exp_summary = await CatalogExpansionService.expand_catalog_on_search(
+            db=db,
+            raw_query=clean_q,
+            client_identifier=client_key,
+        )
+        for new_tid in (exp_summary.get("new_track_ids") or [])[:3]:
+            background_tasks.add_task(
+                CatalogExpansionService.hydrate_album_for_track_background,
+                new_tid,
+            )
+        if exp_summary.get("added_count", 0) > 0:
+            result = await DisambiguationService.disambiguate_search(
+                db=db,
+                query=q,
+                artist_id=artist_id,
+                include_producer_works=include_producer_works,
+                include_unverified=include_unverified,
+                sort_by=sort_by,
+                limit=limit,
+                user_id=uid,
+            )
 
-    search_result = await DisambiguationService.disambiguate_search(
-        db=db,
-        query=payload.query,
-        include_unverified=payload.include_unverified,
-        sort_by=payload.sort_by,
-        limit=payload.limit,
-    )
-    search_result["expansion"] = {
-        "triggered": expansion_summary.get("triggered", False),
-        "cached": expansion_summary.get("cached", False),
-        "reason": expansion_summary.get("reason"),
-        "added_count": expansion_summary.get("added_count", 0),
-        "enriched_count": expansion_summary.get("enriched_count", 0),
-        "quota_status": CatalogExpansionService.get_quota_status(),
-    }
-    return search_result
+    if uid and (enter or record_search) and clean_q and result.get("all_ranked"):
+        top_track_id_str = result["all_ranked"][0].get("track_id")
+        if top_track_id_str:
+            await DisambiguationService.record_user_search_signal(
+                db=db,
+                user_id=uid,
+                top_track_id=uuid.UUID(top_track_id_str),
+                raw_query=clean_q,
+            )
+
+    return result
 
 
 @router.post("/vote")

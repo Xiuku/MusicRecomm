@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import math
 import re
 import uuid
@@ -10,6 +11,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.security import escape_sql_like
 from app.models.base import AsyncSessionLocal
+from app.models.history import UserHistory
 from app.models.track import Album, Artist, Track
 
 # Canonical #Hashtag catalog mapping user-friendly Chinese/English #tags to DB (field, exact_value)
@@ -37,6 +39,37 @@ STYLE_TAG_CATALOG: List[Dict[str, str]] = [
     {"tag": "#歐美舞曲合成器", "subtitle": "Dance / Synth Pop", "category": "細分風格", "field": "subgenre", "value": "Dance / Synth Pop", "artist_role": "歌手"},
     {"tag": "#歐美流行搖滾", "subtitle": "Alt / Pop Rock", "category": "細分風格", "field": "subgenre", "value": "Alt / Pop Rock", "artist_role": "歌手"},
 ]
+
+STYLE_CATALOG_BY_VALUE: Dict[Tuple[str, str], Dict[str, str]] = {
+    (entry["field"], entry["value"]): entry for entry in STYLE_TAG_CATALOG
+}
+
+# Cross-style similar subgenre affinity graph (相似曲風關聯圖)
+SIMILAR_SUBGENRE_MAP: Dict[str, List[str]] = {
+    "Vocaloid Electro / Pop": ["Vocaloid Hall of Legend", "Vocaloid Rock / Band", "Anime J-Pop"],
+    "Vocaloid Rock / Band": ["Vocaloid Electro / Pop", "J-Rock / Band Pop", "Vocaloid Hall of Legend"],
+    "Vocaloid Hall of Legend": ["Vocaloid Electro / Pop", "Vocaloid Rock / Band", "Anime J-Pop"],
+    "J-Pop Mainstream": ["Anime J-Pop", "J-Rock / Band Pop"],
+    "Anime J-Pop": ["J-Pop Mainstream", "Vocaloid Electro / Pop", "J-Rock / Band Pop"],
+    "J-Rock / Band Pop": ["J-Pop Mainstream", "Anime J-Pop", "Vocaloid Rock / Band", "Alt / Pop Rock"],
+    "K-Pop Idol / Dance": ["K-R&B / Hip-Hop", "K-Ballad / Band / OST", "Dance / Synth Pop"],
+    "K-Ballad / Band / OST": ["K-Pop Idol / Dance", "K-R&B / Hip-Hop", "Mandopop Classic"],
+    "K-R&B / Hip-Hop": ["K-Pop Idol / Dance", "K-Ballad / Band / OST", "Mainstream Western Pop"],
+    "Cantopop Golden Era": ["Mandopop Classic", "Taiwanese / Folk Classic"],
+    "Mandopop Classic": ["Cantopop Golden Era", "Taiwanese / Folk Classic"],
+    "Taiwanese / Folk Classic": ["Mandopop Classic", "Cantopop Golden Era"],
+    "Mainstream Western Pop": ["Dance / Synth Pop", "Alt / Pop Rock"],
+    "Dance / Synth Pop": ["Mainstream Western Pop", "K-Pop Idol / Dance", "Alt / Pop Rock"],
+    "Alt / Pop Rock": ["Mainstream Western Pop", "Dance / Synth Pop", "J-Rock / Band Pop"],
+}
+
+GENRE_DEFAULT_SUBGENRES_MAP: Dict[str, List[str]] = {
+    "Vocaloid": ["Vocaloid Electro / Pop", "Vocaloid Hall of Legend", "Vocaloid Rock / Band"],
+    "J-Pop": ["J-Pop Mainstream", "Anime J-Pop", "J-Rock / Band Pop"],
+    "K-Pop": ["K-Pop Idol / Dance", "K-Ballad / Band / OST", "K-R&B / Hip-Hop"],
+    "Chinese Classic": ["Mandopop Classic", "Cantopop Golden Era", "Taiwanese / Folk Classic"],
+    "Western Pop": ["Mainstream Western Pop", "Dance / Synth Pop", "Alt / Pop Rock"],
+}
 
 TAG_LOOKUP_MAP: Dict[str, Tuple[str, str]] = {}
 for _entry in STYLE_TAG_CATALOG:
@@ -551,6 +584,227 @@ class DisambiguationService:
             return list(res.scalars().all())
 
     @classmethod
+    async def _query_affinity_candidates(
+        cls,
+        preferred_subgenres: List[str],
+        preferred_genres: List[str],
+        limit: int,
+        sort_by: str = "popular",
+    ) -> List[Track]:
+        """
+        Fetch official tracks matching the user's liked/searched/browsed subgenres & similar genres
+        so even smaller genre catalogs (e.g. K-Pop, Chinese Classic, Western Pop) are guaranteed
+        to surface at the top of the personalized main page.
+        """
+        if not preferred_subgenres and not preferred_genres:
+            return []
+
+        async with AsyncSessionLocal() as session:
+            conds = []
+            if preferred_subgenres:
+                conds.append(Track.subgenre.in_(preferred_subgenres))
+            if preferred_genres:
+                conds.append(Track.genre.in_(preferred_genres))
+
+            stmt = (
+                select(Track)
+                .join(Artist, Track.artist_id == Artist.id)
+                .join(Album, Track.album_id == Album.id)
+                .options(selectinload(Track.artist), selectinload(Track.album))
+                .where(
+                    Track.is_official_release.is_(True),
+                    or_(*conds),
+                )
+            )
+            stmt = cls._apply_sql_sort_order(stmt, sort_by).limit(limit)
+            res = await session.execute(stmt)
+            return list(res.scalars().all())
+
+    @classmethod
+    async def record_user_search_signal(
+        cls,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        top_track_id: uuid.UUID,
+        raw_query: str,
+    ) -> None:
+        """
+        Record or refresh a compact `action='search'` entry in `UserHistory` so recent user searches
+        immediately contribute to main-page similar-genre recommendations and track prioritization.
+        """
+        note_str = f"q:{raw_query.strip()[:80]}"
+        recent_res = await db.execute(
+            select(UserHistory)
+            .where(
+                UserHistory.user_id == user_id,
+                UserHistory.action == "search",
+            )
+            .order_by(UserHistory.timestamp.desc())
+            .limit(10)
+        )
+        recent_rows = list(recent_res.scalars().all())
+        for row in recent_rows:
+            if row.note == note_str or row.track_id == top_track_id:
+                row.track_id = top_track_id
+                row.note = note_str
+                row.timestamp = datetime.datetime.now(datetime.timezone.utc)
+                await db.commit()
+                return
+
+        db.add(
+            UserHistory(
+                user_id=user_id,
+                track_id=top_track_id,
+                action="search",
+                hierarchy_tier="search",
+                dwell_seconds=0.0,
+                note=note_str,
+            )
+        )
+        await db.commit()
+
+    @classmethod
+    async def compute_user_genre_affinity(
+        cls,
+        db: AsyncSession,
+        user_id: Optional[uuid.UUID],
+    ) -> Dict[str, Any]:
+        """
+        Build a personalized style & similar-genre profile from 3 user signals:
+          1. Liked / Playlist-saved songs (`vote:upvote`, `add_playlist`) -> highest weight
+          2. Recent searches (`action == 'search'`, including searched `#標籤`) -> high weight
+          3. Recent browsing & 15s previews (`view_card`, `preview`, `dwell`) -> medium weight
+        Propagates affinity across `SIMILAR_SUBGENRE_MAP` to surface similar-genre options & tracks.
+        """
+        empty_profile: Dict[str, Any] = {
+            "has_signals": False,
+            "subgenre_weights": {},
+            "genre_weights": {},
+            "artist_weights": {},
+            "direct_subgenres": set(),
+            "downvoted_track_ids": set(),
+            "recommended_genres": [],
+        }
+        if not user_id:
+            return empty_profile
+
+        stmt = (
+            select(UserHistory, Track)
+            .join(Track, UserHistory.track_id == Track.id)
+            .where(UserHistory.user_id == user_id)
+            .order_by(UserHistory.timestamp.desc())
+            .limit(100)
+        )
+        rows = (await db.execute(stmt)).all()
+        if not rows:
+            return empty_profile
+
+        subgenre_weights: Dict[str, float] = {}
+        genre_weights: Dict[str, float] = {}
+        artist_weights: Dict[str, float] = {}
+        direct_subgenres: Set[str] = set()
+        downvoted_track_ids: Set[str] = set()
+        seen_votes: Set[str] = set()
+
+        for idx, (hist, track) in enumerate(rows):
+            tid_str = str(track.id)
+            decay = max(0.35, 1.0 - idx * 0.012)
+            action = (hist.action or "").lower()
+            note = hist.note or ""
+            sg = track.subgenre or ""
+            g = track.genre or ""
+            aid_str = str(track.artist_id)
+
+            if note in ("vote:upvote", "vote:downvote"):
+                if tid_str in seen_votes:
+                    continue
+                seen_votes.add(tid_str)
+                if note == "vote:downvote":
+                    downvoted_track_ids.add(tid_str)
+                    artist_weights[aid_str] = artist_weights.get(aid_str, 0.0) - 2.0
+                    continue
+                base_w = 5.5 * decay
+            elif action == "add_playlist":
+                base_w = 5.0 * decay
+            elif action == "search":
+                base_w = 4.0 * decay
+                if note.startswith("q:"):
+                    q_tags, _ = parse_hashtags_and_text(note[2:])
+                    for qt in q_tags:
+                        mapped = TAG_LOOKUP_MAP.get(qt.strip().lower())
+                        if mapped:
+                            m_field, m_val = mapped
+                            if m_field == "subgenre":
+                                subgenre_weights[m_val] = subgenre_weights.get(m_val, 0.0) + 3.5 * decay
+                                direct_subgenres.add(m_val)
+                            elif m_field == "genre":
+                                genre_weights[m_val] = genre_weights.get(m_val, 0.0) + 3.0 * decay
+                                for child_sg in GENRE_DEFAULT_SUBGENRES_MAP.get(m_val, []):
+                                    subgenre_weights[child_sg] = (
+                                        subgenre_weights.get(child_sg, 0.0) + 1.8 * decay
+                                    )
+            elif action == "preview":
+                base_w = 3.0 * decay
+            elif action in ("view_card", "dwell"):
+                base_w = 2.2 * decay
+            else:
+                continue
+
+            if sg:
+                subgenre_weights[sg] = subgenre_weights.get(sg, 0.0) + base_w
+                direct_subgenres.add(sg)
+                for sim_idx, sim_sg in enumerate(SIMILAR_SUBGENRE_MAP.get(sg, [])):
+                    sim_factor = 0.48 if sim_idx == 0 else 0.34
+                    subgenre_weights[sim_sg] = (
+                        subgenre_weights.get(sim_sg, 0.0) + base_w * sim_factor
+                    )
+            if g:
+                genre_weights[g] = genre_weights.get(g, 0.0) + base_w * 0.55
+            artist_weights[aid_str] = artist_weights.get(aid_str, 0.0) + base_w * 0.65
+
+        positive_subgenres = [
+            (sg_key, score)
+            for sg_key, score in sorted(subgenre_weights.items(), key=lambda kv: kv[1], reverse=True)
+            if score > 0.5
+        ]
+        if not positive_subgenres:
+            return empty_profile
+
+        # Build up to 6 recommended similar-genre `#標籤` options for the main page
+        recommended_genres: List[Dict[str, Any]] = []
+        seen_tags: Set[str] = set()
+
+        for sg_val, sg_score in positive_subgenres:
+            cat_entry = STYLE_CATALOG_BY_VALUE.get(("subgenre", sg_val))
+            if not cat_entry or cat_entry["tag"] in seen_tags:
+                continue
+            seen_tags.add(cat_entry["tag"])
+            is_direct = sg_val in direct_subgenres
+            recommended_genres.append(
+                {
+                    "tag": cat_entry["tag"],
+                    "subtitle": cat_entry["subtitle"],
+                    "category": cat_entry["category"],
+                    "field": cat_entry["field"],
+                    "value": cat_entry["value"],
+                    "reason": "近期喜愛與探索" if is_direct else "相似曲風推薦",
+                    "affinity_score": round(sg_score, 2),
+                }
+            )
+            if len(recommended_genres) >= 6:
+                break
+
+        return {
+            "has_signals": True,
+            "subgenre_weights": subgenre_weights,
+            "genre_weights": genre_weights,
+            "artist_weights": artist_weights,
+            "direct_subgenres": direct_subgenres,
+            "downvoted_track_ids": downvoted_track_ids,
+            "recommended_genres": recommended_genres,
+        }
+
+    @classmethod
     async def disambiguate_search(
         cls,
         db: AsyncSession,
@@ -560,11 +814,14 @@ class DisambiguationService:
         artist_id: Optional[uuid.UUID] = None,
         include_producer_works: bool = False,
         sort_by: str = "popular",
+        user_id: Optional[uuid.UUID] = None,
     ) -> Dict[str, Any]:
         """
         Query Spotify and YouTube Music search endpoints simultaneously via `asyncio.gather`,
         supporting `#hashtag` style filtering + P主 alias & composer/tie-in resolution + free-text queries,
         and return canonical track records ordered by `popular` (熱門), `newest` (最新), or `oldest` (最早).
+        When on the default main page (`query == ''` and `artist_id is None`), prioritizes tracks from
+        the user's liked/searched/browsed genres and similar subgenres at the top of the feed.
         """
         normalized_sort = sort_by if sort_by in ("popular", "newest", "oldest") else "popular"
         tag_tokens, free_text = parse_hashtags_and_text(query)
@@ -577,22 +834,54 @@ class DisambiguationService:
         ).strip()
         effective_query = (base_token or cleaned) if cleaned else ""
 
-        # Query Spotify and YouTube Music candidate pools simultaneously
-        spotify_pool, yt_pool = await asyncio.gather(
+        is_homepage_default = not tag_tokens and not effective_query and artist_id is None
+        affinity = await cls.compute_user_genre_affinity(db=db, user_id=user_id)
+        has_personal_affinity = is_homepage_default and bool(affinity.get("has_signals"))
+
+        top_aff_subgenres: List[str] = []
+        top_aff_genres: List[str] = []
+        if has_personal_affinity:
+            top_aff_subgenres = [
+                sg
+                for sg, _ in sorted(
+                    affinity["subgenre_weights"].items(), key=lambda kv: kv[1], reverse=True
+                )[:6]
+            ]
+            top_aff_genres = [
+                g
+                for g, _ in sorted(
+                    affinity["genre_weights"].items(), key=lambda kv: kv[1], reverse=True
+                )[:3]
+            ]
+
+        # Query Spotify, YouTube Music, and (on personalized homepage) Affinity candidate pools in parallel
+        query_tasks = [
             cls._query_spotify_candidates(
                 tag_tokens, effective_query, limit * 2, artist_id, include_producer_works, normalized_sort
             ),
             cls._query_youtube_music_candidates(
                 tag_tokens, effective_query, limit * 2, artist_id, include_producer_works, normalized_sort
             ),
-        )
+        ]
+        if has_personal_affinity:
+            query_tasks.append(
+                cls._query_affinity_candidates(
+                    top_aff_subgenres, top_aff_genres, limit * 2, normalized_sort
+                )
+            )
+
+        pool_results = await asyncio.gather(*query_tasks)
+        downvoted_ids: Set[str] = affinity.get("downvoted_track_ids", set())
 
         # Merge unique tracks by UUID
         merged_by_id: Dict[uuid.UUID, Track] = {}
-        for t in spotify_pool + yt_pool:
-            if not include_unverified and not t.is_official_release:
-                continue
-            merged_by_id[t.id] = t
+        for pool in pool_results:
+            for t in pool:
+                if not include_unverified and not t.is_official_release:
+                    continue
+                if is_homepage_default and str(t.id) in downvoted_ids:
+                    continue
+                merged_by_id[t.id] = t
 
         tracks = list(merged_by_id.values())
         official_durations = [t.duration_seconds for t in tracks if t.is_official_release]
@@ -602,6 +891,10 @@ class DisambiguationService:
             else 210
         )
 
+        max_sg_w = max(affinity["subgenre_weights"].values(), default=1.0) or 1.0
+        max_g_w = max(affinity["genre_weights"].values(), default=1.0) or 1.0
+        max_art_w = max(affinity["artist_weights"].values(), default=1.0) or 1.0
+
         ranked_items: List[Dict[str, Any]] = []
         for t in tracks:
             metrics = cls.compute_disambiguation_metrics(
@@ -609,9 +902,28 @@ class DisambiguationService:
                 query=cleaned,
                 expected_duration_sec=reference_duration,
             )
+            sg_norm = (
+                affinity["subgenre_weights"].get(t.subgenre, 0.0) / max_sg_w
+                if has_personal_affinity
+                else 0.0
+            )
+            g_norm = (
+                affinity["genre_weights"].get(t.genre, 0.0) / max_g_w
+                if has_personal_affinity
+                else 0.0
+            )
+            art_raw = (
+                affinity["artist_weights"].get(str(t.artist_id), 0.0)
+                if has_personal_affinity
+                else 0.0
+            )
+            art_norm = max(-0.5, min(1.0, art_raw / max_art_w)) if art_raw else 0.0
+            affinity_boost = round(sg_norm * 95.0 + g_norm * 25.0 + art_norm * 18.0, 3)
+
             ranked_items.append(
                 {
                     "track_id": str(t.id),
+                    "artist_id": str(t.artist_id),
                     "title": t.title,
                     "artist_name": t.artist.name if t.artist else "Unknown Artist",
                     "album_title": t.album.title if t.album else "Unknown Album",
@@ -628,6 +940,8 @@ class DisambiguationService:
                     "spotify_id": t.spotify_id,
                     "youtube_video_id": t.youtube_video_id,
                     "crowd_trust_score": metrics["crowd_trust_score"],
+                    "personal_affinity_boost": affinity_boost,
+                    "is_recommended_for_user": bool(has_personal_affinity and sg_norm >= 0.22),
                     "trust_metrics": metrics,
                 }
             )
@@ -636,6 +950,7 @@ class DisambiguationService:
             ranked_items.sort(
                 key=lambda item: (
                     item.get("release_year") or 0,
+                    item.get("personal_affinity_boost", 0.0) if has_personal_affinity else 0.0,
                     item["trust_metrics"]["crowd_trust_score"],
                     item.get("view_count") or 0,
                 ),
@@ -645,10 +960,45 @@ class DisambiguationService:
             ranked_items.sort(
                 key=lambda item: (
                     item.get("release_year") if item.get("release_year") is not None else 9999,
+                    -(item.get("personal_affinity_boost", 0.0) if has_personal_affinity else 0.0),
                     -item["trust_metrics"]["crowd_trust_score"],
                     -(item.get("view_count") or 0),
                 )
             )
+        elif has_personal_affinity:
+            # Main page personalized ranking: similar-genre & liked-style affinity first, with artist diversity
+            prelim = sorted(
+                ranked_items,
+                key=lambda item: (
+                    item.get("personal_affinity_boost", 0.0)
+                    + item["trust_metrics"]["crowd_trust_score"] * 0.42,
+                    item.get("view_count") or 0,
+                ),
+                reverse=True,
+            )
+            artist_seen_counts: Dict[str, int] = {}
+            for item in prelim:
+                aid = item.get("artist_id") or item["artist_name"]
+                seen_n = artist_seen_counts.get(aid, 0)
+                artist_seen_counts[aid] = seen_n + 1
+                # Gentle diversity penalty after 2 songs from the exact same artist on the main page
+                diversity_penalty = max(0, seen_n - 1) * 28.0
+                item["_home_rank_score"] = (
+                    item.get("personal_affinity_boost", 0.0)
+                    + item["trust_metrics"]["crowd_trust_score"] * 0.42
+                    - diversity_penalty
+                )
+            ranked_items = sorted(
+                prelim,
+                key=lambda item: (
+                    item.get("_home_rank_score", 0.0),
+                    item["trust_metrics"]["crowd_trust_score"],
+                    item.get("view_count") or 0,
+                ),
+                reverse=True,
+            )
+            for item in ranked_items:
+                item.pop("_home_rank_score", None)
         else:
             ranked_items.sort(
                 key=lambda item: (
@@ -662,6 +1012,8 @@ class DisambiguationService:
         return {
             "query": query,
             "sort_by": normalized_sort,
+            "personalized": has_personal_affinity,
+            "recommended_genres": affinity.get("recommended_genres", []),
             "total_candidates": len(sliced),
             "canonical_stream": sliced[0] if sliced else None,
             "alternative_streams": sliced[1:] if len(sliced) > 1 else [],

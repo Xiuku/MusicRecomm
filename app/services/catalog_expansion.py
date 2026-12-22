@@ -682,6 +682,8 @@ class CatalogExpansionService:
                     max_length=180,
                     default="Miku",
                 )
+            if producer_name.strip().lower() in ("初音ミク", "初音未来", "hatsune miku", "miku"):
+                producer_name = "Miku"
 
             albums_arr = item.get("albums") or []
             album_title = sanitize_user_text(
