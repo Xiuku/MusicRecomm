@@ -194,6 +194,8 @@ export default function CrowdSonicSingleScreenApp() {
   const [showAllBrowseCreators, setShowAllBrowseCreators] = useState(false);
   const [browseArtists, setBrowseArtists] = useState<StyleArtistItem[]>([]);
   const [browseLoading, setBrowseLoading] = useState(false);
+  const [expandingCatalog, setExpandingCatalog] = useState(false);
+  const [expansionNotice, setExpansionNotice] = useState<string | null>(null);
 
   // 單邊互斥 Up / Down 投票紀錄
   const [userVotes, setUserVotes] = useState<Record<string, "upvote" | "downvote">>({});
@@ -965,6 +967,51 @@ export default function CrowdSonicSingleScreenApp() {
     selectedTrackId,
   ]);
 
+  // 雙軌混合擴充（軌道二）：僅於使用者明確點擊「延伸搜尋線上曲庫」或查無本地曲目按下 Enter 時觸發（絕不於打字時消耗配額）
+  const handleExpandOnlineCatalog = useCallback(async () => {
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2 || expandingCatalog) return;
+    setExpandingCatalog(true);
+    setExpansionNotice(null);
+    try {
+      const resp = await fetch(`${API_BASE_URL}/search/expand`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: trimmed,
+          include_unverified: includeUnverified,
+          sort_by: trackSortBy,
+          limit: 120,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setExpansionNotice(data.detail || "線上曲庫檢索暫時無法使用，請稍後再試");
+        return;
+      }
+      const ranked: DisambiguatedTrack[] = data.all_ranked || [];
+      setDisambiguatedList(ranked);
+      const exp = data.expansion || {};
+      if (exp.added_count > 0) {
+        setExpansionNotice(
+          `已從線上曲庫新增 ${exp.added_count} 首音源寫入資料庫（背景同步補齊同專輯曲目中）`
+        );
+        fetchStyleTags();
+      } else if (exp.enriched_count > 0) {
+        setExpansionNotice(`已同步補齊 ${exp.enriched_count} 首既有曲目的串流與預覽資訊`);
+      } else if (exp.reason) {
+        setExpansionNotice(exp.reason);
+      } else {
+        setExpansionNotice("線上曲庫同步完成，目前已顯示所有相符音源");
+      }
+    } catch {
+      setExpansionNotice("無法連線至擴充服務，請確認後端運行狀態");
+    } finally {
+      setExpandingCatalog(false);
+    }
+  }, [searchQuery, expandingCatalog, includeUnverified, trackSortBy, fetchStyleTags]);
+
   // 關鍵效能修正：將「音樂 Card 載入」與「背景推薦清單計算」徹底解耦！
   // 音樂 Card 命中快取時 0ms 瞬開，未命中時僅需單一輕量 API (<30ms) 即可立刻渲染，絕不被推薦引擎或 LLM 拖慢！
   const fetchTrackCardAndRecommendations = useCallback(
@@ -1448,7 +1495,21 @@ export default function CrowdSonicSingleScreenApp() {
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => handleSearchInputChange(e.target.value)}
+                  onChange={(e) => {
+                    setExpansionNotice(null);
+                    handleSearchInputChange(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === "Enter" &&
+                      searchQuery.trim().length >= 2 &&
+                      disambiguatedList.length === 0 &&
+                      !isBrowseOpen
+                    ) {
+                      e.preventDefault();
+                      handleExpandOnlineCatalog();
+                    }
+                  }}
                   placeholder="輸入歌曲名稱、藝人、專輯或 #標籤..."
                   className="w-full rounded-2xl border border-white/15 bg-slate-900/90 px-5 py-4 pr-36 text-sm text-white placeholder-slate-500 shadow-2xl focus:border-emerald-400 focus:outline-none"
                 />
@@ -1549,8 +1610,32 @@ export default function CrowdSonicSingleScreenApp() {
                         {selectedBrowseTag.artist_role === "P主" ? "P主列表" : "歌手列表"}
                       </button>
                     )}
+                    {searchQuery.trim().length >= 2 && !selectedBrowseArtistId && (
+                      <button
+                        type="button"
+                        disabled={expandingCatalog}
+                        onClick={handleExpandOnlineCatalog}
+                        title="資料庫找不到想聽的歌？點擊向線上音樂庫檢索並自動收錄至資料庫"
+                        className="rounded-full border border-emerald-400/35 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 backdrop-blur-md px-3 py-1 text-[11px] font-semibold text-emerald-300 transition"
+                      >
+                        {expandingCatalog ? "線上檢索收錄中..." : "+ 延伸搜尋線上曲庫"}
+                      </button>
+                    )}
                     <span>共找到 {disambiguatedList.length} 首音源</span>
                   </div>
+                </div>
+              )}
+
+              {expansionNotice && !isBrowseOpen && (
+                <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-emerald-400/30 bg-emerald-950/40 px-3.5 py-2 text-xs text-emerald-200 backdrop-blur-md">
+                  <span>{expansionNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setExpansionNotice(null)}
+                    className="text-slate-400 hover:text-white text-[11px]"
+                  >
+                    ✕
+                  </button>
                 </div>
               )}
             </div>
@@ -1803,6 +1888,29 @@ export default function CrowdSonicSingleScreenApp() {
                       </>
                     )}
                   </div>
+                )}
+              </div>
+            ) : disambiguatedList.length === 0 ? (
+              <div className="mx-auto max-w-xl rounded-3xl border border-white/15 bg-white/[0.04] backdrop-blur-2xl p-8 text-center shadow-[0_20px_60px_rgba(0,0,0,0.45)]">
+                <div className="text-base font-bold text-white">
+                  目前本地曲庫尚未收錄「{searchQuery.trim() || "此條件"}」的相符音源
+                </div>
+                <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+                  您可點擊下方按鈕（或於搜尋框直接按 Enter）啟動線上音樂庫延伸檢索，系統將自動去重收錄至資料庫並在背景補齊同專輯曲目。
+                </p>
+                {searchQuery.trim().length >= 2 && (
+                  <button
+                    type="button"
+                    disabled={expandingCatalog}
+                    onClick={handleExpandOnlineCatalog}
+                    className="mt-5 inline-flex items-center gap-2 rounded-2xl bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 px-5 py-2.5 text-xs font-bold text-slate-950 shadow-lg shadow-emerald-500/20 transition"
+                  >
+                    <span>
+                      {expandingCatalog
+                        ? "正在從線上曲庫檢索並收錄..."
+                        : `延伸搜尋線上曲庫並收錄「${searchQuery.trim()}」`}
+                    </span>
+                  </button>
                 )}
               </div>
             ) : (

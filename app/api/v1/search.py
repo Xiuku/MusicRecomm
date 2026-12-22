@@ -1,8 +1,8 @@
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,6 +10,7 @@ from app.core.security import get_optional_user
 from app.models.base import get_db
 from app.models.history import UserHistory
 from app.models.user import User
+from app.services.catalog_expansion import CatalogExpansionService
 from app.services.disambiguation import DisambiguationService
 
 router = APIRouter(prefix="/search", tags=["Audio Stream Disambiguation & Crowd Trust"])
@@ -19,6 +20,13 @@ class CrowdVoteRequest(BaseModel):
     track_id: uuid.UUID
     vote_type: str
     previous_vote: Optional[str] = None
+
+
+class OnlineCatalogExpandRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=120)
+    include_unverified: bool = False
+    sort_by: Literal["newest", "popular", "oldest"] = "popular"
+    limit: int = Field(default=120, ge=1, le=500)
 
 
 @router.get("/tags")
@@ -75,6 +83,62 @@ async def disambiguate_search(
         sort_by=sort_by,
         limit=limit,
     )
+
+
+@router.get("/expansion-status")
+async def get_catalog_expansion_status() -> Dict[str, Any]:
+    """Return daily API quota guard counters and background scheduled sync status."""
+    return CatalogExpansionService.get_quota_status()
+
+
+@router.post("/expand")
+async def expand_catalog_by_user_query(
+    payload: OnlineCatalogExpandRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    current_user: Optional[User] = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    Track 2 (Protected On-Demand Search Expansion):
+    Explicitly triggered by the user when searching for new/long-tail songs not yet in PostgreSQL.
+    Fetches from low-cost official metadata APIs first, deduplicates via `dedup_fingerprint`,
+    schedules background full-album hydration, and returns the updated disambiguated list.
+    """
+    client_key = (
+        f"user:{current_user.id}"
+        if current_user
+        else f"ip:{request.client.host if request.client else 'unknown'}"
+    )
+    expansion_summary = await CatalogExpansionService.expand_catalog_on_search(
+        db=db,
+        raw_query=payload.query,
+        client_identifier=client_key,
+    )
+
+    # Hydrate full album tracklists in the background for up to 3 newly discovered albums
+    for new_tid in (expansion_summary.get("new_track_ids") or [])[:3]:
+        background_tasks.add_task(
+            CatalogExpansionService.hydrate_album_for_track_background,
+            new_tid,
+        )
+
+    search_result = await DisambiguationService.disambiguate_search(
+        db=db,
+        query=payload.query,
+        include_unverified=payload.include_unverified,
+        sort_by=payload.sort_by,
+        limit=payload.limit,
+    )
+    search_result["expansion"] = {
+        "triggered": expansion_summary.get("triggered", False),
+        "cached": expansion_summary.get("cached", False),
+        "reason": expansion_summary.get("reason"),
+        "added_count": expansion_summary.get("added_count", 0),
+        "enriched_count": expansion_summary.get("enriched_count", 0),
+        "quota_status": CatalogExpansionService.get_quota_status(),
+    }
+    return search_result
 
 
 @router.post("/vote")

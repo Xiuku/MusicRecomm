@@ -1,6 +1,7 @@
 import secrets
+import urllib.parse
 from functools import lru_cache
-from typing import List
+from typing import Any, Dict, List, Tuple
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -14,13 +15,89 @@ _EPHEMERAL_DEV_SECRET = secrets.token_urlsafe(48)
 _EPHEMERAL_DEV_ENCRYPTION = secrets.token_urlsafe(48)
 
 
+def normalize_asyncpg_database_url(
+    raw_url: str,
+    explicit_ssl_mode: str = "",
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Normalize local or cloud-managed PostgreSQL URLs (Supabase, Neon, Render, RDS, Cloud SQL)
+    into a valid `postgresql+asyncpg://` URL + `asyncpg` `connect_args`:
+      - Converts `postgres://` or `postgresql://` -> `postgresql+asyncpg://`
+      - Translates `?sslmode=require` (unsupported directly by asyncpg) into `connect_args['ssl'] = 'require'`
+      - Translates `?pgbouncer=true` (e.g. Supabase Transaction Pooler) into `statement_cache_size = 0`
+      - Strips `channel_binding` and non-asyncpg query flags that would raise TypeError
+    """
+    url = (raw_url or "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+
+    parsed = urllib.parse.urlsplit(url)
+    query_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+
+    connect_args: Dict[str, Any] = {}
+    kept_pairs: List[Tuple[str, str]] = []
+    detected_ssl = (explicit_ssl_mode or "").strip().lower()
+
+    for k, v in query_pairs:
+        k_low = k.lower()
+        v_low = (v or "").strip().lower()
+        if k_low in ("sslmode", "ssl"):
+            if not detected_ssl:
+                detected_ssl = v_low
+            continue
+        if k_low == "pgbouncer":
+            if v_low in ("1", "true", "yes"):
+                connect_args["statement_cache_size"] = 0
+            continue
+        if k_low in ("channel_binding",):
+            continue
+        kept_pairs.append((k, v))
+
+    hostname = (parsed.hostname or "localhost").lower()
+    is_local_host = hostname in ("localhost", "127.0.0.1", "::1", "postgres", "db")
+
+    if detected_ssl in ("disable", "false", "0", "off"):
+        connect_args["ssl"] = False
+    elif detected_ssl in ("require", "verify-ca", "verify-full", "prefer", "true", "1"):
+        connect_args["ssl"] = "require"
+    elif not is_local_host and any(
+        cloud_domain in hostname
+        for cloud_domain in (
+            "neon.tech",
+            "supabase.co",
+            "supabase.com",
+            "render.com",
+            "railway.app",
+            "amazonaws.com",
+            "azure.com",
+            "aivencloud.com",
+        )
+    ):
+        # Managed cloud PostgreSQL providers mandate TLS connections by default
+        connect_args["ssl"] = "require"
+
+    if "pooler.supabase.com" in hostname and "statement_cache_size" not in connect_args:
+        connect_args["statement_cache_size"] = 0
+
+    clean_query = urllib.parse.urlencode(kept_pairs)
+    normalized_url = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, clean_query, parsed.fragment)
+    )
+    return normalized_url, connect_args
+
+
 class Settings(BaseSettings):
     PROJECT_NAME: str = "CrowdSonic - Music Recommendation & Aggregation System"
     API_V1_STR: str = "/api/v1"
     ENVIRONMENT: str = "development"
 
-    # Database & Redis (Loaded from .env; zero credentials hardcoded in source)
+    # Database & Redis (Supports Local & Cloud-Managed PostgreSQL: Supabase / Neon / Render / RDS)
     DATABASE_URL: str = ""
+    DB_SSL_MODE: str = ""  # Optional override: "" (auto) | "require" | "disable"
+    DB_CONNECT_ARGS: Dict[str, Any] = {}
+    RAW_DATABASE_URL: str = ""
     REDIS_URL: str = "redis://localhost:6379/0"
 
     # JWT & At-Rest OAuth Token Encryption (Must be set in .env; zero static fallback keys in Git)
@@ -59,6 +136,16 @@ class Settings(BaseSettings):
     # Preview Service Settings
     PREVIEW_DURATION_SECONDS: int = 15
 
+    # Dual-Track Hybrid Catalog Expansion Settings (Track 1: Scheduled Daily Sync + Track 2: Protected On-Demand Search)
+    YOUTUBE_API_KEY: str = ""  # Optional: Only consumed when low-cost sources miss & within strict daily quota budget
+    ENABLE_CATALOG_SCHEDULER: bool = True
+    CATALOG_DAILY_SYNC_INTERVAL_HOURS: int = 24
+    CATALOG_DAILY_BATCH_MAX_TRACKS: int = 120
+    CATALOG_DAILY_LOW_COST_REQUEST_LIMIT: int = 600
+    CATALOG_DAILY_YOUTUBE_QUOTA_BUDGET: int = 3500
+    CATALOG_SEARCH_YOUTUBE_QUOTA_BUDGET: int = 3500
+    CATALOG_SEARCH_COOLDOWN_SECONDS: int = 3
+
     @model_validator(mode="after")
     def validate_and_guard_secrets(self) -> "Settings":
         env_low = (self.ENVIRONMENT or "development").strip().lower()
@@ -69,7 +156,14 @@ class Settings(BaseSettings):
                 raise RuntimeError(
                     "CRITICAL SECURITY ERROR: DATABASE_URL must be configured via environment variables in production."
                 )
+            self.RAW_DATABASE_URL = "postgresql+asyncpg://localhost:5432/music_recom"
             self.DATABASE_URL = "postgresql+asyncpg://localhost:5432/music_recom"
+            self.DB_CONNECT_ARGS = {}
+        else:
+            self.RAW_DATABASE_URL = self.DATABASE_URL
+            norm_url, conn_args = normalize_asyncpg_database_url(self.DATABASE_URL, self.DB_SSL_MODE)
+            self.DATABASE_URL = norm_url
+            self.DB_CONNECT_ARGS = conn_args
 
         if self.SECRET_KEY.strip() in FORBIDDEN_PLACEHOLDER_KEYS:
             if is_prod:

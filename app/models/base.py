@@ -5,29 +5,35 @@ from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
 
-if not settings.DATABASE_URL.startswith("postgresql+asyncpg://"):
+_NORMALIZED_DB_URL = settings.DATABASE_URL
+_DB_CONNECT_ARGS = dict(settings.DB_CONNECT_ARGS)
+
+if not _NORMALIZED_DB_URL.startswith("postgresql+asyncpg://"):
     raise RuntimeError(
-        "Only PostgreSQL (postgresql+asyncpg://) is supported. Please check DATABASE_URL in .env."
+        "Only PostgreSQL (postgresql+asyncpg://, postgresql://, or postgres://) is supported. "
+        "Please check DATABASE_URL in .env."
     )
 
 # Use NullPool in automated test environment to avoid cross-event-loop connection reuse;
-# use high-concurrency QueuePool in development/production runtime.
+# use resilient QueuePool with pre-ping & SSL support for local and cloud-managed PostgreSQL.
 if settings.ENVIRONMENT == "testing":
     engine = create_async_engine(
-        settings.DATABASE_URL,
+        _NORMALIZED_DB_URL,
         echo=False,
         future=True,
         poolclass=NullPool,
+        connect_args=_DB_CONNECT_ARGS,
     )
 else:
     engine = create_async_engine(
-        settings.DATABASE_URL,
+        _NORMALIZED_DB_URL,
         echo=False,
         future=True,
         pool_size=10,
         max_overflow=20,
         pool_pre_ping=True,
-        pool_recycle=1800,
+        pool_recycle=300,
+        connect_args=_DB_CONNECT_ARGS,
     )
 
 AsyncSessionLocal = async_sessionmaker(

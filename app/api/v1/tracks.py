@@ -1,7 +1,7 @@
 import uuid
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 from app.models.base import get_db
 from app.models.track import Track
 from app.services.aggregator import AggregatorService
+from app.services.catalog_expansion import CatalogExpansionService
 from app.services.disambiguation import DisambiguationService
 from app.services.preview_service import PreviewService
 
@@ -67,6 +68,7 @@ async def list_catalog_tracks(
 @router.get("/{track_id}/links")
 async def get_track_links(
     track_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
     live_odesli: bool = Query(default=False, description="Query live Odesli API if available"),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
@@ -74,6 +76,7 @@ async def get_track_links(
     Core Specification Endpoint: `GET /api/v1/tracks/{track_id}/links`
     Calls Odesli API (`https://api.song.link/v1-alpha.1/links?url=...`) with Redis caching
     to return streaming platform URLs (Spotify, Apple Music, YouTube Music) and 15s chorus metadata.
+    Also triggers non-blocking background full-album hydration if this track was added on-demand.
     """
     result = await db.execute(
         select(Track)
@@ -83,6 +86,15 @@ async def get_track_links(
     track = result.scalar_one_or_none()
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
+
+    pubs = track.platform_publishers or {}
+    if not pubs.get("album_hydrated") and (
+        pubs.get("itunes_collection_id") or pubs.get("spotify_album_id")
+    ):
+        background_tasks.add_task(
+            CatalogExpansionService.hydrate_album_for_track_background,
+            track.id,
+        )
 
     card = await AggregatorService.resolve_linkfire_card(track, fetch_live_odesli=live_odesli)
     card["trust_metrics"] = DisambiguationService.compute_disambiguation_metrics(track)
