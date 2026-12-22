@@ -5,39 +5,41 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.security import get_current_user
+from app.core.security import get_current_user, sanitize_user_text
 from app.models.base import get_db
 from app.models.history import UserHistory
 from app.models.track import Album, Track, normalize_music_text
 from app.models.user import User, UserPlatformAuth
+from app.services.disambiguation import DisambiguationService
 from app.services.oauth_service import get_valid_platform_token
 
 router = APIRouter(prefix="/playlists", tags=["One-Click Add to Spotify & YouTube Music Playlists"])
 
 SPOTIFY_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
 YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+PLAYLIST_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 SPOTIFY_URL_EXTRACT_RE = re.compile(r"open\.spotify\.com/track/([A-Za-z0-9]{22})")
 YOUTUBE_URL_EXTRACT_RE = re.compile(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})")
 
 
 class OneClickAddRequest(BaseModel):
-    platform: str  # "spotify" | "google"
+    platform: str = Field(..., max_length=32)  # "spotify" | "google"
     track_id: uuid.UUID
-    playlist_name: str = "AI Recommendation"
-    playlist_id: Optional[str] = None
+    playlist_name: str = Field(default="AI Recommendation", max_length=100)
+    playlist_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class OneClickAddAlbumRequest(BaseModel):
-    platform: str  # "spotify" | "google"
+    platform: str = Field(..., max_length=32)  # "spotify" | "google"
     track_id: uuid.UUID
     album_id: Optional[uuid.UUID] = None
-    playlist_name: str = "AI Recommendation"
-    playlist_id: Optional[str] = None
+    playlist_name: str = Field(default="AI Recommendation", max_length=100)
+    playlist_id: Optional[str] = Field(default=None, max_length=128)
 
 
 def _extract_valid_spotify_id(track: Track) -> Optional[str]:
@@ -202,6 +204,15 @@ async def one_click_add_to_playlist(
     if platform_norm not in ("spotify", "google"):
         raise HTTPException(status_code=400, detail="平台參數必須為 'spotify' 或 'google'")
 
+    safe_playlist_name = sanitize_user_text(
+        payload.playlist_name, max_length=100, default="AI Recommendation"
+    )
+    safe_playlist_id = (
+        payload.playlist_id.strip()
+        if payload.playlist_id and PLAYLIST_ID_SAFE_RE.match(payload.playlist_id.strip())
+        else None
+    )
+
     track_res = await db.execute(
         select(Track)
         .options(selectinload(Track.artist), selectinload(Track.album))
@@ -241,12 +252,16 @@ async def one_click_add_to_playlist(
             else ""
         )
         track.crowd_upvotes += 2
+        track.view_count += 30_000
+        track.crowd_trust_score = DisambiguationService.compute_disambiguation_metrics(track)[
+            "crowd_trust_score"
+        ]
         db.add(
             UserHistory(
                 user_id=current_user.id,
                 track_id=track.id,
                 action="add_playlist",
-                note=f"Added to {platform_norm}:{payload.playlist_name}",
+                note=f"Added to {platform_norm}:{safe_playlist_name}",
             )
         )
         await db.commit()
@@ -255,8 +270,8 @@ async def one_click_add_to_playlist(
             "mode": "sandbox_oauth_verified",
             "platform": platform_norm,
             "connected_account": auth_record.platform_display_name if auth_record else "Verified Listener",
-            "playlist_name": payload.playlist_name,
-            "playlist_id": payload.playlist_id or f"{platform_norm}_pl_ai_recom",
+            "playlist_name": safe_playlist_name,
+            "playlist_id": safe_playlist_id or f"{platform_norm}_pl_ai_recom",
             "track": {
                 "track_id": str(track.id),
                 "title": track.title,
@@ -265,7 +280,7 @@ async def one_click_add_to_playlist(
                 "youtube_video_id": resolved_yt,
                 "external_url": external_url,
             },
-            "message": f"已將《{track.title}》一鍵加入 {'Spotify' if platform_norm == 'spotify' else 'YouTube Music'} 播放清單「{payload.playlist_name}」！",
+            "message": f"已將《{track.title}》一鍵加入 {'Spotify' if platform_norm == 'spotify' else 'YouTube Music'} 播放清單「{safe_playlist_name}」！",
         }
 
     # Live OAuth API execution
@@ -278,8 +293,8 @@ async def one_click_add_to_playlist(
                 access_token=access_token,
                 track=track,
                 spotify_track_id=sid,
-                playlist_id=payload.playlist_id,
-                playlist_name=payload.playlist_name,
+                playlist_id=safe_playlist_id,
+                playlist_name=safe_playlist_name,
             )
         else:
             vid = await resolve_and_cache_youtube_video_id(db, track, access_token)
@@ -289,8 +304,8 @@ async def one_click_add_to_playlist(
                 access_token=access_token,
                 track=track,
                 youtube_video_id=vid,
-                playlist_id=payload.playlist_id,
-                playlist_name=payload.playlist_name,
+                playlist_id=safe_playlist_id,
+                playlist_name=safe_playlist_name,
             )
     except HTTPException as exc:
         if exc.status_code == 401 and auth_record:
@@ -299,12 +314,16 @@ async def one_click_add_to_playlist(
         raise
 
     track.crowd_upvotes += 2
+    track.view_count += 30_000
+    track.crowd_trust_score = DisambiguationService.compute_disambiguation_metrics(track)[
+        "crowd_trust_score"
+    ]
     db.add(
         UserHistory(
             user_id=current_user.id,
             track_id=track.id,
             action="add_playlist",
-            note=f"Added to {platform_norm}:{payload.playlist_name}",
+            note=f"Added to {platform_norm}:{safe_playlist_name}",
         )
     )
     await db.commit()
@@ -627,6 +646,15 @@ async def one_click_add_album_to_playlist(
     if platform_norm not in ("spotify", "google"):
         raise HTTPException(status_code=400, detail="平台參數必須為 'spotify' 或 'google'")
 
+    safe_playlist_name = sanitize_user_text(
+        payload.playlist_name, max_length=100, default="AI Recommendation"
+    )
+    safe_playlist_id = (
+        payload.playlist_id.strip()
+        if payload.playlist_id and PLAYLIST_ID_SAFE_RE.match(payload.playlist_id.strip())
+        else None
+    )
+
     track_res = await db.execute(
         select(Track)
         .options(selectinload(Track.artist), selectinload(Track.album))
@@ -673,12 +701,16 @@ async def one_click_add_album_to_playlist(
         serialized_tracks = []
         for t, pid in effective_pairs:
             t.crowd_upvotes += 1
+            t.view_count += 15_000
+            t.crowd_trust_score = DisambiguationService.compute_disambiguation_metrics(t)[
+                "crowd_trust_score"
+            ]
             db.add(
                 UserHistory(
                     user_id=current_user.id,
                     track_id=t.id,
                     action="add_playlist",
-                    note=f"Added album track to {platform_norm}:{payload.playlist_name}",
+                    note=f"Added album track to {platform_norm}:{safe_playlist_name}",
                 )
             )
             serialized_tracks.append(
@@ -699,14 +731,14 @@ async def one_click_add_album_to_playlist(
             "mode": "sandbox_oauth_verified",
             "platform": platform_norm,
             "connected_account": auth_record.platform_display_name if auth_record else "Verified Listener",
-            "playlist_name": payload.playlist_name,
-            "playlist_id": payload.playlist_id or f"{platform_norm}_pl_ai_recom",
+            "playlist_name": safe_playlist_name,
+            "playlist_id": safe_playlist_id or f"{platform_norm}_pl_ai_recom",
             "album_id": str(target_album_id),
             "album_title": album_title,
             "total_album_tracks": len(album_tracks),
             "added_count": len(effective_pairs),
             "tracks": serialized_tracks,
-            "message": f"已由資料庫完整檢索專輯《{album_title}》共 {len(effective_pairs)} 首曲目，一鍵加入 {platform_label} 播放清單「{payload.playlist_name}」！",
+            "message": f"已由資料庫完整檢索專輯《{album_title}》共 {len(effective_pairs)} 首曲目，一鍵加入 {platform_label} 播放清單「{safe_playlist_name}」！",
         }
 
     # Live OAuth API execution
@@ -724,8 +756,8 @@ async def one_click_add_album_to_playlist(
                 album_title=album_title,
                 total_album_tracks=len(album_tracks),
                 track_pairs=valid_pairs,
-                playlist_id=payload.playlist_id,
-                playlist_name=payload.playlist_name,
+                playlist_id=safe_playlist_id,
+                playlist_name=safe_playlist_name,
             )
         else:
             result = await _add_album_to_youtube_live(
@@ -734,8 +766,8 @@ async def one_click_add_album_to_playlist(
                 album_title=album_title,
                 total_album_tracks=len(album_tracks),
                 track_pairs=valid_pairs,
-                playlist_id=payload.playlist_id,
-                playlist_name=payload.playlist_name,
+                playlist_id=safe_playlist_id,
+                playlist_name=safe_playlist_name,
             )
     except HTTPException as exc:
         if exc.status_code == 401 and auth_record:
@@ -745,12 +777,16 @@ async def one_click_add_album_to_playlist(
 
     for t, _ in valid_pairs:
         t.crowd_upvotes += 1
+        t.view_count += 15_000
+        t.crowd_trust_score = DisambiguationService.compute_disambiguation_metrics(t)[
+            "crowd_trust_score"
+        ]
         db.add(
             UserHistory(
                 user_id=current_user.id,
                 track_id=t.id,
                 action="add_playlist",
-                note=f"Added album track to {platform_norm}:{payload.playlist_name}",
+                note=f"Added album track to {platform_norm}:{safe_playlist_name}",
             )
         )
     await db.commit()

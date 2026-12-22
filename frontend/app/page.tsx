@@ -15,8 +15,8 @@ interface StoredAccountSession {
   id: string;
   email: string;
   username: string;
-  accessToken: string;
   isDemo: boolean;
+  sessionExpired?: boolean;
 }
 
 type TrackSortOption = "newest" | "popular" | "oldest";
@@ -153,8 +153,8 @@ export default function CrowdSonicSingleScreenApp() {
   // 登入與串流平台綁定彈窗開關
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
-  // 使用者登入與多帳號切換狀態 (僅保留已登入帳號與目前開發階段體驗帳號)
-  const [jwtToken, setJwtToken] = useState<string | null>(null);
+  // 使用者登入與多帳號切換狀態（JWT 全面改由 HttpOnly Cookie 儲存與驗證，前端不落地保存任何 Token）
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<{
     id: string;
     email: string;
@@ -324,17 +324,24 @@ export default function CrowdSonicSingleScreenApp() {
 
   // 判斷目前是否為「已登入且憑證有效之正式會員帳號」（不包括體驗帳號與憑證已過期帳號）
   const isRealLoggedInMember = Boolean(
-    currentUser && jwtToken && currentUser.email !== DEMO_EMAIL
+    currentUser && isAuthenticated && currentUser.email !== DEMO_EMAIL
   );
   // 會員登入與註冊新帳號區塊顯示條件：未登入有效正式會員（如訪客/體驗帳號/憑證已過期）時顯示；登入正式會員後隱藏，直到點選「切換帳號 -> 新增帳號」才顯示
   const shouldShowAuthForms = !isRealLoggedInMember || showAddAccountAuth;
 
-  // 儲存或更新已授權帳號清單（僅保存本機已登入過的帳號與開發體驗帳號）
+  // 儲存或更新已授權帳號清單（僅保存帳號顯示名稱與信箱，嚴禁將任何 JWT / Token 寫入 localStorage）
   const upsertKnownAccount = useCallback((account: StoredAccountSession) => {
+    const cleanAccount: StoredAccountSession = {
+      id: account.id,
+      email: account.email,
+      username: account.username,
+      isDemo: Boolean(account.isDemo),
+      sessionExpired: Boolean(account.sessionExpired),
+    };
     setKnownAccounts((prev) => {
-      const filtered = prev.filter((a) => a.email !== account.email);
+      const filtered = prev.filter((a) => a.email !== cleanAccount.email);
       // 讓開發體驗帳號固定排在清單中，方便隨時切換
-      const next = account.isDemo ? [...filtered, account] : [account, ...filtered];
+      const next = cleanAccount.isDemo ? [...filtered, cleanAccount] : [cleanAccount, ...filtered];
       try {
         localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
       } catch {
@@ -346,7 +353,7 @@ export default function CrowdSonicSingleScreenApp() {
 
   const promptReloginForExpiredAccount = useCallback(
     (email?: string, username?: string) => {
-      setJwtToken(null);
+      setIsAuthenticated(false);
       setPlatformStatus({
         spotify: { connected: false, display_name: null, expired_message: null },
         google: { connected: false, display_name: null, expired_message: null },
@@ -354,7 +361,7 @@ export default function CrowdSonicSingleScreenApp() {
       if (email && email !== DEMO_EMAIL) {
         setKnownAccounts((prev) => {
           const next = prev.map((a) =>
-            a.email === email ? { ...a, accessToken: "" } : a
+            a.email === email ? { ...a, sessionExpired: true } : a
           );
           try {
             localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
@@ -375,14 +382,26 @@ export default function CrowdSonicSingleScreenApp() {
     []
   );
 
-  // 讀取本機曾登入的帳號並確保「開發體驗帳號」存在於切換清單，同時主動驗證非測試帳號 JWT 是否仍有效
+  // 讀取本機帳號顯示清單（自動清除舊版可能殘留的 accessToken 欄位），並透過 HttpOnly Cookie 驗證或初始化登入工作階段
   useEffect(() => {
     let savedList: StoredAccountSession[] = [];
     try {
       const raw = localStorage.getItem(ACCOUNTS_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) savedList = parsed;
+        if (Array.isArray(parsed)) {
+          savedList = parsed
+            .filter((item) => item && typeof item.email === "string")
+            .map((item) => ({
+              id: String(item.id || ""),
+              email: String(item.email),
+              username: String(item.username || "音樂探索者"),
+              isDemo: Boolean(item.isDemo || item.email === DEMO_EMAIL),
+              sessionExpired: Boolean(item.sessionExpired),
+            }));
+          // 立即覆寫回 localStorage，確保舊版任何明文 accessToken 徹底自瀏覽器清除
+          localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(savedList));
+        }
       }
     } catch {
       savedList = [];
@@ -393,42 +412,32 @@ export default function CrowdSonicSingleScreenApp() {
 
     const bootstrapDemoAndInitialSession = async () => {
       try {
-        const resp = await fetch(`${API_BASE_URL}/auth/demo-session`, {
-          method: "POST",
+        // 1. 優先以 HttpOnly Cookie 檢查目前是否已有有效的登入工作階段（避免覆寫正式會員的 Cookie）
+        const meResp = await fetch(`${API_BASE_URL}/auth/me`, {
+          credentials: "include",
         });
-        if (!resp.ok) return;
-        const data = await resp.json();
-        const demoSession: StoredAccountSession = {
-          id: data.user.id,
-          email: data.user.email,
-          username: data.user.username,
-          accessToken: data.access_token,
-          isDemo: true,
-        };
-        upsertKnownAccount(demoSession);
-
-        // 若本機已有先前登入過的正式會員帳號，先向後端 `/auth/me` 驗證其 JWT 是否未過期
-        const savedNonDemo = savedList.find((a) => !a.isDemo);
-        if (savedNonDemo && savedNonDemo.accessToken) {
-          const meResp = await fetch(`${API_BASE_URL}/auth/me`, {
-            headers: { Authorization: `Bearer ${savedNonDemo.accessToken}` },
-          });
-          if (meResp.ok) {
-            const meData = await meResp.json();
-            const freshToken = meData.access_token || savedNonDemo.accessToken;
+        if (meResp.ok) {
+          const meData = await meResp.json();
+          if (meData.user) {
+            const isDemoUser = meData.user.email === DEMO_EMAIL;
             upsertKnownAccount({
-              id: meData.user?.id || savedNonDemo.id,
-              email: meData.user?.email || savedNonDemo.email,
-              username: meData.user?.username || savedNonDemo.username,
-              accessToken: freshToken,
-              isDemo: false,
+              id: meData.user.id,
+              email: meData.user.email,
+              username: meData.user.username,
+              isDemo: isDemoUser,
+              sessionExpired: false,
             });
-            setJwtToken(freshToken);
-            setCurrentUser(meData.user || {
-              id: savedNonDemo.id,
-              email: savedNonDemo.email,
-              username: savedNonDemo.username,
-            });
+            if (!isDemoUser && !savedList.some((a) => a.isDemo)) {
+              upsertKnownAccount({
+                id: "demo-curator",
+                email: DEMO_EMAIL,
+                username: "Alex Rivera (Demo Curator)",
+                isDemo: true,
+                sessionExpired: false,
+              });
+            }
+            setCurrentUser(meData.user);
+            setIsAuthenticated(true);
             setPlatformStatus({
               spotify: {
                 connected: Boolean(meData.platforms?.spotify?.connected),
@@ -442,13 +451,25 @@ export default function CrowdSonicSingleScreenApp() {
               },
             });
             return;
-          } else if (meResp.status === 401) {
-            // 舊的非測試帳號 JWT 已過期：標記其 accessToken 為空字串保留於切換選單，啟動時先安全使用體驗帳號
-            upsertKnownAccount({ ...savedNonDemo, accessToken: "" });
           }
         }
 
-        setJwtToken(demoSession.accessToken);
+        // 2. 若尚無有效 HttpOnly Cookie，初始化開發體驗帳號 HttpOnly Cookie 工作階段
+        const resp = await fetch(`${API_BASE_URL}/auth/demo-session`, {
+          method: "POST",
+          credentials: "include",
+        });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const demoSession: StoredAccountSession = {
+          id: data.user.id,
+          email: data.user.email,
+          username: data.user.username,
+          isDemo: true,
+          sessionExpired: false,
+        };
+        upsertKnownAccount(demoSession);
+        setIsAuthenticated(true);
         setCurrentUser({
           id: demoSession.id,
           email: demoSession.email,
@@ -525,44 +546,69 @@ export default function CrowdSonicSingleScreenApp() {
 
     if (acc.isDemo) {
       setShowAddAccountAuth(false);
-      if (acc.accessToken) {
-        setJwtToken(acc.accessToken);
-        setCurrentUser({ id: acc.id, email: acc.email, username: acc.username });
-      } else {
-        const resp = await fetch(`${API_BASE_URL}/auth/demo-session`, { method: "POST" });
+      try {
+        const resp = await fetch(`${API_BASE_URL}/auth/demo-session`, {
+          method: "POST",
+          credentials: "include",
+        });
         if (resp.ok) {
           const data = await resp.json();
           upsertKnownAccount({
             id: data.user.id,
             email: data.user.email,
             username: data.user.username,
-            accessToken: data.access_token,
             isDemo: true,
+            sessionExpired: false,
           });
-          setJwtToken(data.access_token);
+          setIsAuthenticated(true);
           setCurrentUser(data.user);
         }
+      } catch (err) {
+        console.error("切換體驗帳號失敗:", err);
       }
       return;
     }
 
     setCurrentUser({ id: acc.id, email: acc.email, username: acc.username });
-    if (!acc.accessToken) {
+    if (acc.sessionExpired) {
       promptReloginForExpiredAccount(acc.email, acc.username);
       return;
     }
 
-    setShowAddAccountAuth(false);
-    setJwtToken(acc.accessToken);
+    try {
+      const resp = await fetch(`${API_BASE_URL}/auth/switch-account`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: acc.email }),
+      });
+      if (!resp.ok) {
+        promptReloginForExpiredAccount(acc.email, acc.username);
+        return;
+      }
+      const data = await resp.json();
+      setShowAddAccountAuth(false);
+      upsertKnownAccount({
+        id: data.user.id,
+        email: data.user.email,
+        username: data.user.username,
+        isDemo: false,
+        sessionExpired: false,
+      });
+      setIsAuthenticated(true);
+      setCurrentUser(data.user);
+    } catch {
+      promptReloginForExpiredAccount(acc.email, acc.username);
+    }
   };
 
   const refreshProfileConnections = useCallback(async () => {
-    if (!jwtToken) return;
+    if (!isAuthenticated) return;
     try {
       const resp = await fetch(`${API_BASE_URL}/auth/me`, {
-        headers: { Authorization: `Bearer ${jwtToken}` },
+        credentials: "include",
       });
-      if (resp.status === 401) {
+      if (resp.status === 401 || resp.status === 403) {
         promptReloginForExpiredAccount(currentUser?.email, currentUser?.username);
         return;
       }
@@ -570,15 +616,13 @@ export default function CrowdSonicSingleScreenApp() {
       const data = await resp.json();
       if (data.user) {
         setCurrentUser(data.user);
-        if (data.access_token) {
-          upsertKnownAccount({
-            id: data.user.id,
-            email: data.user.email,
-            username: data.user.username,
-            accessToken: data.access_token,
-            isDemo: data.user.email === DEMO_EMAIL,
-          });
-        }
+        upsertKnownAccount({
+          id: data.user.id,
+          email: data.user.email,
+          username: data.user.username,
+          isDemo: data.user.email === DEMO_EMAIL,
+          sessionExpired: false,
+        });
       }
       setPlatformStatus({
         spotify: {
@@ -595,13 +639,13 @@ export default function CrowdSonicSingleScreenApp() {
     } catch (err) {
       console.error("無法取得平台綁定狀態:", err);
     }
-  }, [jwtToken, currentUser?.email, currentUser?.username, promptReloginForExpiredAccount, upsertKnownAccount]);
+  }, [isAuthenticated, currentUser?.email, currentUser?.username, promptReloginForExpiredAccount, upsertKnownAccount]);
 
   const fetchUserLibrary = useCallback(async () => {
-    if (!jwtToken) return;
+    if (!isAuthenticated) return;
     try {
       const resp = await fetch(`${API_BASE_URL}/auth/library`, {
-        headers: { Authorization: `Bearer ${jwtToken}` },
+        credentials: "include",
       });
       if (!resp.ok) return;
       const data = await resp.json();
@@ -613,7 +657,7 @@ export default function CrowdSonicSingleScreenApp() {
     } catch (err) {
       console.error("無法取得音樂櫃紀錄:", err);
     }
-  }, [jwtToken]);
+  }, [isAuthenticated]);
 
   const recordTrackViewToLibrary = useCallback(
     async (
@@ -638,13 +682,13 @@ export default function CrowdSonicSingleScreenApp() {
         ]);
       }
 
-      if (!jwtToken) return;
+      if (!isAuthenticated) return;
       try {
         await fetch(`${API_BASE_URL}/auth/library/view`, {
           method: "POST",
+          credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${jwtToken}`,
           },
           body: JSON.stringify({ track_id: trackId }),
         });
@@ -655,16 +699,16 @@ export default function CrowdSonicSingleScreenApp() {
         // ignore telemetry errors
       }
     },
-    [jwtToken, fetchUserLibrary]
+    [isAuthenticated, fetchUserLibrary]
   );
 
   const handleClearViewHistory = async () => {
     setViewHistory([]);
-    if (!jwtToken) return;
+    if (!isAuthenticated) return;
     try {
       await fetch(`${API_BASE_URL}/auth/library/view`, {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${jwtToken}` },
+        credentials: "include",
       });
     } catch {
       // ignore
@@ -953,11 +997,9 @@ export default function CrowdSonicSingleScreenApp() {
 
       // 2. 背景非同步載入底部抽屜的相似推薦曲目，不阻擋主卡片互動與試聽
       setRecLoading(true);
-      const headers: Record<string, string> = {};
-      if (jwtToken) headers["Authorization"] = `Bearer ${jwtToken}`;
 
       fetch(`${API_BASE_URL}/recommendations/progressive/${trackId}?limit_per_tier=10`, {
-        headers,
+        credentials: "include",
       })
         .then(async (recResp) => {
           if (!recResp.ok) return;
@@ -976,21 +1018,27 @@ export default function CrowdSonicSingleScreenApp() {
           }
         });
     },
-    [jwtToken, linkfireCard]
+    [linkfireCard, saveCardToCache]
   );
 
   useEffect(() => {
+    if (!isAuthenticated) return;
     refreshProfileConnections();
     fetchUserLibrary();
     if (
-      jwtToken &&
       initialUrlTrackIdRef.current &&
       !recordedInitialUrlTrackRef.current
     ) {
       recordedInitialUrlTrackRef.current = true;
       recordTrackViewToLibrary(initialUrlTrackIdRef.current);
     }
-  }, [refreshProfileConnections, fetchUserLibrary, jwtToken, recordTrackViewToLibrary]);
+  }, [
+    isAuthenticated,
+    currentUser?.id,
+    refreshProfileConnections,
+    fetchUserLibrary,
+    recordTrackViewToLibrary,
+  ]);
 
   useEffect(() => {
     fetchStyleTags();
@@ -1228,12 +1276,10 @@ export default function CrowdSonicSingleScreenApp() {
 
     setVotingTrackId(trackId);
     try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (jwtToken) headers["Authorization"] = `Bearer ${jwtToken}`;
-
       const resp = await fetch(`${API_BASE_URL}/search/vote`, {
         method: "POST",
-        headers,
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           track_id: trackId,
           vote_type: apiVoteType,
@@ -1275,6 +1321,7 @@ export default function CrowdSonicSingleScreenApp() {
 
       const resp = await fetch(`${API_BASE_URL}${endpoint}`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(bodyPayload),
       });
@@ -1287,12 +1334,12 @@ export default function CrowdSonicSingleScreenApp() {
         id: data.user.id,
         email: data.user.email,
         username: data.user.username,
-        accessToken: data.access_token,
         isDemo: data.user.email === DEMO_EMAIL,
+        sessionExpired: false,
       };
       upsertKnownAccount(loggedInAccount);
 
-      setJwtToken(data.access_token);
+      setIsAuthenticated(true);
       setCurrentUser(data.user);
       setAuthEmail("");
       setAuthUsername("");
@@ -1921,7 +1968,7 @@ export default function CrowdSonicSingleScreenApp() {
                 key={linkfireCard.track_id}
                 card={linkfireCard}
                 apiBaseUrl={API_BASE_URL}
-                jwtToken={jwtToken}
+                isAuthenticated={isAuthenticated}
                 connectedPlatforms={{
                   spotify: platformStatus.spotify.connected,
                   google: platformStatus.google.connected,
@@ -2131,12 +2178,12 @@ export default function CrowdSonicSingleScreenApp() {
                           <div className="text-[11px] text-slate-400 truncate">{acc.email}</div>
                         </div>
                         <span
-                          className={`shrink-0 text-[11px] font-semibold ${!acc.isDemo && !acc.accessToken
+                          className={`shrink-0 text-[11px] font-semibold ${!acc.isDemo && acc.sessionExpired
                             ? "text-amber-300"
                             : "text-emerald-300"
                             }`}
                         >
-                          {!acc.isDemo && !acc.accessToken
+                          {!acc.isDemo && acc.sessionExpired
                             ? "需重新登入"
                             : isCurrent
                               ? "使用中"
@@ -2170,7 +2217,7 @@ export default function CrowdSonicSingleScreenApp() {
               <PlatformConnectButton
                 platform="spotify"
                 apiBaseUrl={API_BASE_URL}
-                jwtToken={jwtToken}
+                isAuthenticated={isAuthenticated}
                 connected={platformStatus.spotify.connected}
                 displayName={platformStatus.spotify.display_name}
                 expiredMessage={platformStatus.spotify.expired_message}
@@ -2182,7 +2229,7 @@ export default function CrowdSonicSingleScreenApp() {
               <PlatformConnectButton
                 platform="google"
                 apiBaseUrl={API_BASE_URL}
-                jwtToken={jwtToken}
+                isAuthenticated={isAuthenticated}
                 connected={platformStatus.google.connected}
                 displayName={platformStatus.google.display_name}
                 expiredMessage={platformStatus.google.expired_message}

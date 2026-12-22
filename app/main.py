@@ -1,4 +1,5 @@
 import logging
+import re
 import urllib.parse
 from contextlib import asynccontextmanager
 from typing import Any, Dict
@@ -23,6 +24,8 @@ async def ensure_postgresql_database_exists() -> None:
         settings.DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://", 1)
     )
     target_db = (parsed.path or "/music_recom").lstrip("/") or "music_recom"
+    if not re.match(r"^[A-Za-z0-9_]{1,63}$", target_db):
+        raise RuntimeError("Invalid PostgreSQL database identifier in DATABASE_URL.")
     user = urllib.parse.unquote(parsed.username or "postgres")
     password = urllib.parse.unquote(parsed.password or "")
     host = parsed.hostname or "localhost"
@@ -82,10 +85,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
 )
 
 app.include_router(auth.router, prefix=settings.API_V1_STR)

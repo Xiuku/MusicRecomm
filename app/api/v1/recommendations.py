@@ -1,8 +1,8 @@
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_optional_user
@@ -17,9 +17,9 @@ router = APIRouter(prefix="/recommendations", tags=["Hierarchical Progressive Re
 class TierInteractionRequest(BaseModel):
     seed_track_id: uuid.UUID
     recommended_track_id: uuid.UUID
-    hierarchy_tier: str  # "same_album" | "same_artist" | "same_genre"
-    action: str = "dwell"  # "dwell" | "preview" | "add_playlist" | "skip"
-    dwell_seconds: float = 15.0
+    hierarchy_tier: Literal["same_album", "same_artist", "same_genre"]
+    action: Literal["dwell", "preview", "add_playlist", "skip"] = "dwell"
+    dwell_seconds: float = Field(default=15.0, ge=0.0, le=3600.0)
 
 
 @router.get("/progressive/{seed_track_id}")

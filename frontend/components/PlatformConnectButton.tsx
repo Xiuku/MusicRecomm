@@ -5,7 +5,7 @@ import React, { useEffect, useState } from "react";
 export interface PlatformConnectButtonProps {
   platform: "spotify" | "google";
   apiBaseUrl: string;
-  jwtToken: string | null;
+  isAuthenticated: boolean;
   connected: boolean;
   displayName?: string | null;
   expiredMessage?: string | null;
@@ -16,7 +16,7 @@ export interface PlatformConnectButtonProps {
 export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
   platform,
   apiBaseUrl,
-  jwtToken,
+  isAuthenticated,
   connected,
   displayName,
   expiredMessage,
@@ -30,10 +30,17 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
 
   useEffect(() => {
     setErrorMsg(null);
-  }, [jwtToken, connected]);
+  }, [isAuthenticated, connected]);
 
   useEffect(() => {
     const handlePopupMessage = (event: MessageEvent) => {
+      let expectedBackendOrigin = "";
+      try {
+        expectedBackendOrigin = new URL(apiBaseUrl, window.location.origin).origin;
+      } catch {
+        expectedBackendOrigin = window.location.origin;
+      }
+      if (event.origin !== expectedBackendOrigin) return;
       if (!event.data || event.data.platform !== platform) return;
 
       if (event.data.type === "CROWDSONIC_OAUTH_SUCCESS") {
@@ -48,11 +55,11 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
     };
     window.addEventListener("message", handlePopupMessage);
     return () => window.removeEventListener("message", handlePopupMessage);
-  }, [platform, onConnectionChange]);
+  }, [apiBaseUrl, platform, onConnectionChange]);
 
   const handleConnect = async () => {
     setErrorMsg(null);
-    if (!jwtToken) {
+    if (!isAuthenticated) {
       setErrorMsg("此帳號登入時效已過期或尚未登入，請先於下方輸入密碼登入後再連結授權。");
       onAuthExpired?.();
       return;
@@ -80,14 +87,11 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
 
     setLoading(true);
     try {
-      const resp = await fetch(
-        `${apiBaseUrl}/auth/${platform}/connect?token=${encodeURIComponent(jwtToken)}`,
-        {
-          headers: { Authorization: `Bearer ${jwtToken}` },
-        }
-      );
+      const resp = await fetch(`${apiBaseUrl}/auth/${platform}/connect`, {
+        credentials: "include",
+      });
 
-      if (resp.status === 401) {
+      if (resp.status === 401 || resp.status === 403) {
         popup?.close();
         setLoading(false);
         setErrorMsg("此帳號的登入憑證已過期，請於下方重新輸入密碼登入後即可連結平台。");
@@ -96,13 +100,24 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
       }
 
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.authorization_url) {
+      const authUrl = typeof data.authorization_url === "string" ? data.authorization_url : "";
+      let expectedOrigin = "";
+      try {
+        expectedOrigin = new URL(apiBaseUrl, window.location.origin).origin;
+      } catch {
+        expectedOrigin = window.location.origin;
+      }
+      const isSafeAuthUrl =
+        authUrl.startsWith("https://") ||
+        (expectedOrigin && authUrl.startsWith(expectedOrigin));
+
+      if (!resp.ok || !isSafeAuthUrl) {
         popup?.close();
         throw new Error(data.detail || "無法初始化 OAuth 授權流程");
       }
 
       if (popup && !popup.closed) {
-        popup.location.href = data.authorization_url;
+        popup.location.href = authUrl;
         const timer = setInterval(() => {
           if (popup.closed) {
             clearInterval(timer);
@@ -112,7 +127,7 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
         }, 800);
       } else {
         // 若瀏覽器強制封鎖所有彈出視窗，自動改為當前視窗導向授權（回呼後會自動導回前端）
-        window.location.href = data.authorization_url;
+        window.location.href = authUrl;
       }
     } catch (err: any) {
       popup?.close();
@@ -123,12 +138,12 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
   };
 
   const handleDisconnect = async () => {
-    if (!jwtToken) return;
+    if (!isAuthenticated) return;
     setLoading(true);
     try {
       await fetch(`${apiBaseUrl}/auth/${platform}/disconnect`, {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${jwtToken}` },
+        credentials: "include",
       });
       onConnectionChange();
     } finally {

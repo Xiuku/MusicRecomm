@@ -8,6 +8,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.security import escape_sql_like
 from app.models.base import AsyncSessionLocal
 from app.models.track import Album, Artist, Track
 
@@ -385,8 +386,8 @@ class DisambiguationService:
 
     @staticmethod
     def _build_single_variant_clause(variant: str):
-        v = variant.strip()
-        like_pat = f"%{v}%"
+        v = variant.strip()[:120]
+        like_pat = f"%{escape_sql_like(v)}%"
         producer_blob_col = Track.platform_publishers["producer_credit"]["search_blob"].astext
         producer_key_col = Track.platform_publishers["producer_credit"]["producer_key"].astext
 
@@ -404,14 +405,14 @@ class DisambiguationService:
             )
 
         return or_(
-            Track.title.ilike(like_pat),
-            Artist.name.ilike(like_pat),
-            Album.title.ilike(like_pat),
-            Track.genre.ilike(like_pat),
-            Track.subgenre.ilike(like_pat),
-            Track.version_tag.ilike(like_pat),
-            Track.channel_name.ilike(like_pat),
-            func.coalesce(producer_blob_col, "").ilike(like_pat),
+            Track.title.ilike(like_pat, escape="\\"),
+            Artist.name.ilike(like_pat, escape="\\"),
+            Album.title.ilike(like_pat, escape="\\"),
+            Track.genre.ilike(like_pat, escape="\\"),
+            Track.subgenre.ilike(like_pat, escape="\\"),
+            Track.version_tag.ilike(like_pat, escape="\\"),
+            Track.channel_name.ilike(like_pat, escape="\\"),
+            func.coalesce(producer_blob_col, "").ilike(like_pat, escape="\\"),
         )
 
     @classmethod
@@ -833,8 +834,11 @@ class DisambiguationService:
             field_name, exact_val = mapped
             style_cond = Track.genre == exact_val if field_name == "genre" else Track.subgenre == exact_val
         else:
-            pat = f"%{raw_clean}%"
-            style_cond = or_(Track.genre.ilike(pat), Track.subgenre.ilike(pat))
+            pat = f"%{escape_sql_like(raw_clean[:80])}%"
+            style_cond = or_(
+                Track.genre.ilike(pat, escape="\\"),
+                Track.subgenre.ilike(pat, escape="\\"),
+            )
 
         if is_vocaloid_main:
             voca_stmt = (

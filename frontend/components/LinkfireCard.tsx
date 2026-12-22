@@ -42,7 +42,7 @@ export interface LinkfireCardData {
 export interface LinkfireCardProps {
   card: LinkfireCardData;
   apiBaseUrl: string;
-  jwtToken: string | null;
+  isAuthenticated: boolean;
   connectedPlatforms: {
     spotify: boolean;
     google: boolean;
@@ -64,7 +64,7 @@ const translateBadge = (badge?: string) => {
 export const LinkfireCard: React.FC<LinkfireCardProps> = ({
   card,
   apiBaseUrl,
-  jwtToken,
+  isAuthenticated,
   connectedPlatforms,
   currentVote = null,
   onCrowdVote,
@@ -81,7 +81,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
     : `${backendOrigin}${card.preview_stream_url}`;
 
   const handleOneClickAdd = async (platformKey: "spotify" | "google") => {
-    if (!jwtToken) {
+    if (!isAuthenticated) {
       onRequestConnectPlatform?.(platformKey);
       setPlaylistToast("請先登入並綁定平台帳號。");
       return;
@@ -104,9 +104,9 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
     try {
       const resp = await fetch(`${apiBaseUrl}/playlists/add`, {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${jwtToken}`,
         },
         body: JSON.stringify({
           platform: platformKey,
@@ -116,7 +116,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
       });
       const data = await resp.json();
       if (!resp.ok) {
-        if (resp.status === 401) {
+        if (resp.status === 401 || resp.status === 403) {
           onRequestConnectPlatform?.(platformKey);
         }
         throw new Error(data.detail || "加入播放清單失敗");
@@ -131,7 +131,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
   };
 
   const handleOneClickAddAlbum = async (platformKey: "spotify" | "google") => {
-    if (!jwtToken) {
+    if (!isAuthenticated) {
       onRequestConnectPlatform?.(platformKey);
       setPlaylistToast("請先登入並綁定平台帳號。");
       return;
@@ -155,9 +155,9 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
     try {
       const resp = await fetch(`${apiBaseUrl}/playlists/add-album`, {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${jwtToken}`,
         },
         body: JSON.stringify({
           platform: platformKey,
@@ -167,7 +167,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
       });
       const data = await resp.json();
       if (!resp.ok) {
-        if (resp.status === 401) {
+        if (resp.status === 401 || resp.status === 403) {
           onRequestConnectPlatform?.(platformKey);
         }
         throw new Error(data.detail || "整張專輯加入播放清單失敗");
@@ -185,6 +185,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
     try {
       await fetch(`${apiBaseUrl}/search/vote`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           track_id: completedTrackId,
@@ -347,26 +348,29 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
           選擇串流平台開啟完整歌曲
         </div>
         <div className="space-y-2">
-          {Object.values(card.platforms).map((pf) => (
-            <a
-              key={pf.platform}
-              href={pf.url}
-              target="_blank"
-              rel="noreferrer"
-              className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/5 hover:bg-white/10 px-4 py-3 transition group"
-            >
-              <div className="flex items-center gap-3">
-                <span
-                  className="h-3 w-3 rounded-full shadow-sm"
-                  style={{ backgroundColor: pf.badge_color }}
-                />
-                <span className="text-sm font-semibold text-slate-100">{pf.display_name}</span>
-              </div>
-              <span className="rounded-xl bg-white/10 group-hover:bg-white/20 px-3 py-1 text-xs font-medium text-white transition">
-                前往播放 ↗
-              </span>
-            </a>
-          ))}
+          {Object.values(card.platforms).map((pf) => {
+            const safeHref = /^https?:\/\//i.test(pf.url) ? pf.url : "#";
+            return (
+              <a
+                key={pf.platform}
+                href={safeHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/5 hover:bg-white/10 px-4 py-3 transition group"
+              >
+                <div className="flex items-center gap-3">
+                  <span
+                    className="h-3 w-3 rounded-full shadow-sm"
+                    style={{ backgroundColor: pf.badge_color }}
+                  />
+                  <span className="text-sm font-semibold text-slate-100">{pf.display_name}</span>
+                </div>
+                <span className="rounded-xl bg-white/10 group-hover:bg-white/20 px-3 py-1 text-xs font-medium text-white transition">
+                  前往播放 ↗
+                </span>
+              </a>
+            );
+          })}
         </div>
       </div>
     </div>

@@ -17,8 +17,8 @@ router = APIRouter(prefix="/search", tags=["Audio Stream Disambiguation & Crowd 
 
 class CrowdVoteRequest(BaseModel):
     track_id: uuid.UUID
-    vote_type: str  # "upvote" | "downvote" | "complete_15s"
-    previous_vote: Optional[str] = None  # "upvote" | "downvote" | None
+    vote_type: str
+    previous_vote: Optional[str] = None
 
 
 @router.get("/tags")
@@ -93,7 +93,8 @@ async def vote_stream_authenticity(
             detail="vote_type must be 'upvote', 'downvote', 'cancel', or 'complete_15s'",
         )
 
-    # Check if authenticated user already cast an upvote/downvote on this track
+    if payload.previous_vote is not None and payload.previous_vote not in ("upvote", "downvote"):
+        raise HTTPException(status_code=400, detail="Invalid previous_vote value")
     existing_vote_entry: Optional[UserHistory] = None
     effective_previous_vote = payload.previous_vote
 

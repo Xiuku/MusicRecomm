@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.security import decrypt_token, encrypt_token, parse_uuid
+from app.core.security import decrypt_token, encrypt_token, parse_uuid, sanitize_user_text
 from app.models.base import AsyncSessionLocal
 from app.models.user import UserPlatformAuth
 
@@ -157,8 +157,13 @@ class OAuthService:
             expires_in = int(token_data.get("expires_in", 3600))
             scope = token_data.get("scope", "")
             profile = await cls._fetch_platform_profile(platform, plain_access)
-            platform_user_id = profile.get("id")
-            platform_display_name = profile.get("display_name") or profile.get("name") or profile.get("email")
+            platform_user_id = sanitize_user_text(profile.get("id"), max_length=128, default="unknown")
+            raw_disp = profile.get("display_name") or profile.get("name") or profile.get("email")
+            platform_display_name = sanitize_user_text(
+                raw_disp,
+                max_length=120,
+                default=f"{platform.title()} Connected User",
+            )
 
         token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
 
@@ -232,7 +237,16 @@ class OAuthService:
         if expires_at and expires_at <= now + timedelta(minutes=5):
             auth_record = await cls.silent_refresh_token(db, auth_record)
 
-        decrypted = decrypt_token(auth_record.access_token)
+        try:
+            decrypted = decrypt_token(auth_record.access_token)
+        except HTTPException:
+            auth_record.is_active = False
+            await db.commit()
+            platform_label = "Spotify" if platform == "spotify" else "YouTube Music"
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"{platform_label} 加密金鑰已更新或授權已失效，請重新點擊連結授權。",
+            )
         if not decrypted:
             raise HTTPException(status_code=401, detail=f"Invalid stored token for {platform}")
         return decrypted, auth_record
@@ -244,7 +258,10 @@ class OAuthService:
         auth_record: UserPlatformAuth,
     ) -> UserPlatformAuth:
         """Silently refresh an expired Spotify or Google OAuth access token using stored `refresh_token`."""
-        plain_refresh = decrypt_token(auth_record.refresh_token)
+        try:
+            plain_refresh = decrypt_token(auth_record.refresh_token)
+        except HTTPException:
+            plain_refresh = None
         if not plain_refresh:
             auth_record.is_active = False
             await db.commit()
