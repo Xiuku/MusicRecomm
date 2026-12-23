@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 
 export interface PlatformConnectButtonProps {
   platform: "spotify" | "google";
@@ -25,8 +25,37 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
 }) => {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const trustedCallbackOriginRef = useRef<string>("");
   const isSpotify = platform === "spotify";
   const label = isSpotify ? "Spotify" : "YouTube Music (Google)";
+
+  const getTrustedOrigins = useCallback((): Set<string> => {
+    const origins = new Set<string>();
+    if (typeof window !== "undefined" && window.location?.origin) {
+      origins.add(window.location.origin);
+    }
+    try {
+      const baseOrigin =
+        typeof window !== "undefined"
+          ? new URL(apiBaseUrl, window.location.origin).origin
+          : new URL(apiBaseUrl).origin;
+      if (baseOrigin) origins.add(baseOrigin);
+    } catch {
+      // ignore relative URL when window is unavailable during SSR
+    }
+    const envBackend = (process.env.NEXT_PUBLIC_BACKEND_ORIGIN || "").trim();
+    if (envBackend) {
+      try {
+        origins.add(new URL(envBackend).origin);
+      } catch {
+        // ignore malformed optional env var
+      }
+    }
+    if (trustedCallbackOriginRef.current) {
+      origins.add(trustedCallbackOriginRef.current);
+    }
+    return origins;
+  }, [apiBaseUrl]);
 
   useEffect(() => {
     setErrorMsg(null);
@@ -34,13 +63,8 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
 
   useEffect(() => {
     const handlePopupMessage = (event: MessageEvent) => {
-      let expectedBackendOrigin = "";
-      try {
-        expectedBackendOrigin = new URL(apiBaseUrl, window.location.origin).origin;
-      } catch {
-        expectedBackendOrigin = window.location.origin;
-      }
-      if (event.origin !== expectedBackendOrigin) return;
+      const trustedOrigins = getTrustedOrigins();
+      if (!trustedOrigins.has(event.origin)) return;
       if (!event.data || event.data.platform !== platform) return;
 
       if (event.data.type === "CROWDSONIC_OAUTH_SUCCESS") {
@@ -55,7 +79,7 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
     };
     window.addEventListener("message", handlePopupMessage);
     return () => window.removeEventListener("message", handlePopupMessage);
-  }, [apiBaseUrl, platform, onConnectionChange]);
+  }, [getTrustedOrigins, platform, onConnectionChange]);
 
   const handleConnect = async () => {
     setErrorMsg(null);
@@ -101,15 +125,18 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
 
       const data = await resp.json().catch(() => ({}));
       const authUrl = typeof data.authorization_url === "string" ? data.authorization_url : "";
-      let expectedOrigin = "";
-      try {
-        expectedOrigin = new URL(apiBaseUrl, window.location.origin).origin;
-      } catch {
-        expectedOrigin = window.location.origin;
+      if (typeof data.callback_origin === "string" && data.callback_origin.startsWith("http")) {
+        try {
+          trustedCallbackOriginRef.current = new URL(data.callback_origin).origin;
+        } catch {
+          // ignore malformed origin
+        }
       }
+      const trustedOrigins = getTrustedOrigins();
       const isSafeAuthUrl =
         authUrl.startsWith("https://") ||
-        (expectedOrigin && authUrl.startsWith(expectedOrigin));
+        authUrl.startsWith("/") ||
+        Array.from(trustedOrigins).some((orig) => Boolean(orig) && authUrl.startsWith(orig));
 
       if (!resp.ok || !isSafeAuthUrl) {
         popup?.close();

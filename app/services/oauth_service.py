@@ -50,9 +50,16 @@ class OAuthService:
         return encrypt_token(payload) or ""
 
     @staticmethod
+    def _extract_url_origin(raw_url: str) -> str:
+        parsed = urllib.parse.urlsplit((raw_url or "").strip())
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+        return ""
+
+    @staticmethod
     def verify_encrypted_oauth_state(state: str, expected_platform: str) -> uuid.UUID:
-        """Decrypt the Fernet OAuth state token, verify platform, and return `user_id` (UUID)."""
-        decrypted_str = decrypt_token(state)
+        """Decrypt the Fernet OAuth state token (10-minute TTL), verify platform, and return `user_id` (UUID)."""
+        decrypted_str = decrypt_token(state, ttl=600)
         if not decrypted_str:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty OAuth state")
         try:
@@ -73,12 +80,14 @@ class OAuthService:
         state = cls.create_encrypted_oauth_state(user_id, platform)
 
         if platform == "spotify":
+            cb_origin = cls._extract_url_origin(settings.SPOTIFY_REDIRECT_URI)
             if not settings.SPOTIFY_CLIENT_ID or settings.SPOTIFY_CLIENT_ID == "your-spotify-client-id":
                 callback_params = urllib.parse.urlencode({"code": "demo_spotify_oauth_code", "state": state})
                 return {
                     "platform": "spotify",
                     "mode": "sandbox_instant_oauth",
                     "authorization_url": f"{settings.SPOTIFY_REDIRECT_URI}?{callback_params}",
+                    "callback_origin": cb_origin,
                     "scopes": settings.SPOTIFY_SCOPES,
                     "state": state,
                 }
@@ -95,17 +104,20 @@ class OAuthService:
                 "platform": "spotify",
                 "mode": "live_oauth",
                 "authorization_url": f"{SPOTIFY_AUTH_URL}?{urllib.parse.urlencode(params)}",
+                "callback_origin": cb_origin,
                 "scopes": settings.SPOTIFY_SCOPES,
                 "state": state,
             }
 
         if platform == "google":
+            cb_origin = cls._extract_url_origin(settings.GOOGLE_REDIRECT_URI)
             if not settings.GOOGLE_CLIENT_ID or settings.GOOGLE_CLIENT_ID.startswith("your-google-client-id"):
                 callback_params = urllib.parse.urlencode({"code": "demo_google_oauth_code", "state": state})
                 return {
                     "platform": "google",
                     "mode": "sandbox_instant_oauth",
                     "authorization_url": f"{settings.GOOGLE_REDIRECT_URI}?{callback_params}",
+                    "callback_origin": cb_origin,
                     "scopes": settings.GOOGLE_SCOPES,
                     "state": state,
                 }
@@ -124,6 +136,7 @@ class OAuthService:
                 "platform": "google",
                 "mode": "live_oauth",
                 "authorization_url": f"{GOOGLE_AUTH_URL}?{urllib.parse.urlencode(params)}",
+                "callback_origin": cb_origin,
                 "scopes": settings.GOOGLE_SCOPES,
                 "state": state,
             }

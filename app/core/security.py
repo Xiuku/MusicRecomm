@@ -33,6 +33,14 @@ def is_secure_cookie_env() -> bool:
     return (settings.ENVIRONMENT or "").strip().lower() in ("production", "prod", "staging", "online")
 
 
+def get_cookie_samesite_and_secure() -> tuple[str, bool]:
+    samesite_mode = (settings.COOKIE_SAMESITE or "lax").strip().lower()
+    if samesite_mode not in ("lax", "strict", "none"):
+        samesite_mode = "lax"
+    secure_flag = True if samesite_mode == "none" else is_secure_cookie_env()
+    return samesite_mode, secure_flag
+
+
 def _get_fernet() -> Fernet:
     """Derive a deterministic 32-byte URL-safe base64 key for Fernet from ENCRYPTION_KEY."""
     digest = hashlib.sha256(settings.ENCRYPTION_KEY.encode("utf-8")).digest()
@@ -48,17 +56,17 @@ def encrypt_token(plain_token: Optional[str]) -> Optional[str]:
     return f.encrypt(plain_token.encode("utf-8")).decode("utf-8")
 
 
-def decrypt_token(cipher_token: Optional[str]) -> Optional[str]:
-    """Decrypt platform OAuth access/refresh tokens or state user_id retrieved from database/URL."""
+def decrypt_token(cipher_token: Optional[str], ttl: Optional[int] = None) -> Optional[str]:
+    """Decrypt platform OAuth access/refresh tokens or time-bounded state user_id retrieved from database/URL."""
     if not cipher_token:
         return None
     f = _get_fernet()
     try:
-        return f.decrypt(cipher_token.encode("utf-8")).decode("utf-8")
+        return f.decrypt(cipher_token.encode("utf-8"), ttl=ttl).decode("utf-8")
     except (InvalidToken, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or tampered encrypted token/state",
+            detail="Invalid, expired, or tampered encrypted token/state",
         ) from exc
 
 
@@ -162,7 +170,7 @@ def set_auth_cookies(
     `HttpOnly` cookies so JavaScript / XSS can never read account tokens from `localStorage`.
     """
     max_age = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
-    secure_flag = is_secure_cookie_env()
+    samesite_mode, secure_flag = get_cookie_samesite_and_secure()
 
     response.set_cookie(
         key=AUTH_COOKIE_NAME,
@@ -170,7 +178,7 @@ def set_auth_cookies(
         max_age=max_age,
         httponly=True,
         secure=secure_flag,
-        samesite="lax",
+        samesite=samesite_mode,  # type: ignore[arg-type]
         path="/",
     )
 
@@ -189,14 +197,21 @@ def set_auth_cookies(
             max_age=max_age,
             httponly=True,
             secure=secure_flag,
-            samesite="lax",
+            samesite=samesite_mode,  # type: ignore[arg-type]
             path="/",
         )
 
 
 def clear_active_auth_cookie(response: Response) -> None:
-    """Clear the active HttpOnly session cookie."""
-    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    """Clear the active HttpOnly session cookie with matching security attributes."""
+    samesite_mode, secure_flag = get_cookie_samesite_and_secure()
+    response.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=secure_flag,
+        samesite=samesite_mode,  # type: ignore[arg-type]
+    )
 
 
 def parse_uuid(value: Any) -> uuid.UUID:

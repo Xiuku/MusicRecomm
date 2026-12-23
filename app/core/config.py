@@ -1,9 +1,10 @@
+from functools import lru_cache
+import json
 import secrets
 import urllib.parse
-from functools import lru_cache
-from typing import Any, Dict, List, Tuple
-from pydantic import model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing import Annotated, Any, Dict, List, Tuple
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 FORBIDDEN_PLACEHOLDER_KEYS = {
     "",
@@ -78,7 +79,9 @@ def normalize_asyncpg_database_url(
         # Managed cloud PostgreSQL providers mandate TLS connections by default
         connect_args["ssl"] = "require"
 
-    if "pooler.supabase.com" in hostname and "statement_cache_size" not in connect_args:
+    if (
+        "pooler.supabase.com" in hostname or "-pooler." in hostname
+    ) and "statement_cache_size" not in connect_args:
         connect_args["statement_cache_size"] = 0
 
     clean_query = urllib.parse.urlencode(kept_pairs)
@@ -105,10 +108,30 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
     ENCRYPTION_KEY: str = ""
+    COOKIE_SAMESITE: str = "lax"  # "lax" (Plan A Vercel Rewrite same-origin) | "none" | "strict"
 
-    # Frontend CORS & Redirect Target
+    # Frontend CORS & Redirect Target (Accepts JSON array, comma-separated URLs, or single plain URL)
     FRONTEND_URL: str = "http://localhost:3000"
-    CORS_ORIGINS: List[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    CORS_ORIGINS: Annotated[List[str], NoDecode] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def parse_flexible_cors_origins(cls, value: Any) -> List[str]:
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [str(item).strip().rstrip("/") for item in parsed if str(item).strip()]
+            return [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+        if isinstance(value, (list, tuple, set)):
+            return [str(item).strip().rstrip("/") for item in value if str(item).strip()]
+        return ["http://localhost:3000"]
 
     # Spotify OAuth 2.0 
     SPOTIFY_CLIENT_ID: str = ""
@@ -183,6 +206,10 @@ class Settings(BaseSettings):
                     "CRITICAL SECURITY ERROR: ENCRYPTION_KEY is missing or uses an insecure placeholder in production."
                 )
             self.ENCRYPTION_KEY = _EPHEMERAL_DEV_ENCRYPTION
+
+        self.FRONTEND_URL = (self.FRONTEND_URL or "http://localhost:3000").strip().rstrip("/")
+        samesite_norm = (self.COOKIE_SAMESITE or "lax").strip().lower()
+        self.COOKIE_SAMESITE = samesite_norm if samesite_norm in ("lax", "strict", "none") else "lax"
 
         if self.FRONTEND_URL and self.FRONTEND_URL not in self.CORS_ORIGINS:
             self.CORS_ORIGINS = list(dict.fromkeys([*self.CORS_ORIGINS, self.FRONTEND_URL]))

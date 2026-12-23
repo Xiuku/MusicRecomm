@@ -5,8 +5,19 @@ import LinkfireCard, { LinkfireCardData } from "../components/LinkfireCard";
 import MusicLibrarySidebar, { LibraryTrackItem } from "../components/MusicLibrarySidebar";
 import PlatformConnectButton from "../components/PlatformConnectButton";
 
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_V1_URL || "http://localhost:8000/api/v1";
+const resolveApiV1BaseUrl = (): string => {
+  const raw = (
+    process.env.NEXT_PUBLIC_API_V1_URL ||
+    process.env.NEXT_PUBLIC_API_BASE_URL ||
+    "/api/v1"
+  )
+    .trim()
+    .replace(/\/+$/, "");
+  if (!raw || raw === "/api/v1") return "/api/v1";
+  return raw.endsWith("/api/v1") ? raw : `${raw}/api/v1`;
+};
+
+const API_BASE_URL = resolveApiV1BaseUrl();
 
 const DEMO_EMAIL = "demo@crowdsonic.ai";
 const ACCOUNTS_STORAGE_KEY = "crowdsonic_known_accounts_v1";
