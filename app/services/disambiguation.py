@@ -270,12 +270,237 @@ def parse_hashtags_and_text(raw_query: str) -> Tuple[List[str], str]:
     remaining = re.sub(r"\s+", " ", remaining).strip()
     return extracted_tags, remaining
 
-# Exact specification noise patterns (-40 penalty) + extended bootleg patterns
+# Exact specification noise patterns (-40 penalty) + extended multi-language derivative / cover / instrumental patterns
 SPEC_NOISE_PATTERNS = ["cover", "remix", "playlist", "reaction", "karaoke"]
-EXTENDED_NOISE_PATTERNS = ["sped up", "slowed", "reverb", "8d audio", "nightcore", "8-bit", "ai cover"]
+EXTENDED_NOISE_PATTERNS = [
+    "sped up",
+    "slowed",
+    "reverb",
+    "8d audio",
+    "nightcore",
+    "8-bit",
+    "ai cover",
+    "instrumental",
+    "off vocal",
+    "music box",
+    "piano ver",
+    "piano version",
+    "orchestra cover",
+    "lofi",
+    "lo-fi",
+    "bootleg",
+    "tribute",
+    "歌ってみた",
+    "弾いてみた",
+    "翻唱",
+    "二創",
+    "二次創作",
+    "鋼琴編曲",
+    "鋼琴版",
+    "演奏版",
+    "純音樂",
+    "伴奏",
+    "饒舌版",
+    "惡搞",
+    "鬼畜",
+    "同人",
+    "オルゴール",
+    "カラオケ",
+    "オフボーカル",
+]
 ALL_NOISE_PATTERNS = SPEC_NOISE_PATTERNS + [
     kw for kw in EXTENDED_NOISE_PATTERNS if kw not in SPEC_NOISE_PATTERNS
 ]
+
+# Multi-language Derivative / Utaite / Doujin / Cover-Channel / Instrumental Detection
+DERIVATIVE_TITLE_OR_TAG_RE = re.compile(
+    r"(?:"
+    r"歌ってみた|弾いてみた|叩いてみた|踊ってみた|翻唱|二創|二次創作|同人|改編版|饒舌版|惡搞|鬼畜|空耳|合唱版|"
+    r"歌唱カバー|[\(\[（【]\s*カバー\s*[\)\]）】]|"
+    r"\bcovered\s+by\b|(?<![a-z])cover(?![a-z])|\btribute\s+to\b|\bin\s+the\s+style\s+of\b|\bparody\b|"
+    r"(?<![a-z])(?:instrumental|off\s*vocal|karaoke|sped\s*up|slowed|nightcore|8d\s*audio|8-?bit|chiptune|reaction)(?![a-z])|"
+    r"カラオケ|オフボーカル|伴奏|純音樂|演奏版|鋼琴編曲|鋼琴版|吉他版|管弦樂版|八音盒|音樂盒|オルゴール|"
+    r"[\(\[（【][^)\]）】]*(?:piano|guitar|orchestra|violin|cello|lofi|lo-fi|music\s*box|arrange|アレンジ)[^)\]）】]*[\)\]）】]|"
+    r"[\(\[（【]\s*から\s*[\"“”'『「]|"
+    r"[\(\[（【]\s*(?:動畫|アニメ)\s*[《「『]"
+    r")",
+    re.IGNORECASE,
+)
+
+ANIME_GAME_COVER_LICENSE_FROM_RE = re.compile(
+    r"[\(\[（【-]\s*from\s+[\"“”'『「]([^\"“”'』」]+)[\"“”'』」]",
+    re.IGNORECASE,
+)
+
+ANIME_GAME_IP_KEYWORDS_RE = re.compile(
+    r"(?:jobless\s*reincarnation|mushoku\s*tensei|bocchi\s*the\s*rock|jujutsu\s*kaisen|"
+    r"demon\s*slayer|kimetsu\s*no\s*yaiba|attack\s*on\s*titan|shingeki\s*no\s*kyojin|"
+    r"chainsaw\s*man|oshi\s*no\s*ko|frieren|one\s*piece|naruto|bleach|spy\s*x\s*family|"
+    r"blue\s*lock|my\s*hero\s*academia|tokyo\s*ghoul|sword\s*art\s*online|evangelion|"
+    r"your\s*name|suzume|genshin|honkai|star\s*rail|blue\s*archive|cyberpunk|"
+    r"無職転生|無職轉生|孤獨搖滾|ぼっち・ざ・ろっく|呪術廻戦|鬼滅の刃|進撃の巨人|チェンソーマン|推しの子|フリーレン)",
+    re.IGNORECASE,
+)
+
+KNOWN_DERIVATIVE_ARTIST_OR_LABEL_RE = re.compile(
+    r"(?:"
+    r"halcyon\s*music|vmak\s*music|richmond\s*tang|yash\s*garg|one\s*project|lmr\s*covers|"
+    r"popdan|蛋黃|雙笙|双笙|fonzi\s*m|animenz|pan\s*piano|ru'?s\s*piano|slsmusic|"
+    r"miura\s*jam|pellek|amalee|leeandlie|samuel\s*kim|kijugo|r3\s*music\s*box|lofi\s*geek|"
+    r"rifti\s*beats|オルゴール|music\s*box|karaoke|\bcovers?\b|tribute|歌い手|翻唱"
+    r")",
+    re.IGNORECASE,
+)
+
+RECOGNIZED_RECORD_LABEL_RE = re.compile(
+    r"(?:"
+    r"toho|aniplex|sony|sacra\s*music|kioon|epic\s*records|sme\b|universal\s*music|virgin\s*music|"
+    r"emi\b|polydor|warner|atlantic|parlophone|pony\s*canyon|lantis|bandai\s*namco|sunrise\s*music|"
+    r"avex|cutting\s*edge|rhythm\s*zone|king\s*record|evil\s*line|starchild|victor|jvckenwood|"
+    r"flying\s*dog|flyingdog|kadokawa|media\s*factory|toy'?s\s*factory|vap\b|nbcuniversal|"
+    r"bushiroad|columbia|nippon\s*columbia|teichiku|crown|for\s*life|amuse|a-sketch|hip\s*land|"
+    r"space\s*shower|b-zone|being|zetima|up-front|johnny|starto|ldh\b|avex|"
+    r"hybe|bighit|ador\b|source\s*music|pledis|koz\b|sm\s*entertainment|jyp\b|yg\s*entertainment|"
+    r"theblacklabel|kakao|stone\s*music|genie\s*music|dreamus|starship|cube\b|fantagio|rbw\b|kq\b|"
+    r"滾石|rock\s*records|華研|him\s*international|相信音樂|b'?in\s*music|杰威爾|jvr\b|"
+    r"福茂|linfair|豐華|forward\s*music|英皇|eeg\b|寰亞|media\s*asia|金牌大風|gold\s*typhoon|"
+    r"寶麗金|polygram|新藝寶|cinepoly|華納|環球|索尼|新力|百代|種子音樂|亞神|何樂|"
+    r"crypton|karl|inc\.|co\.,?\s*ltd\.?|limited|records\b|entertainment\b|music\s*labels?\b|publishing\b|corp\.?"
+    r")",
+    re.IGNORECASE,
+)
+
+DIY_DISTRIBUTOR_OR_MEME_LABEL_RE = re.compile(
+    r"(?:distrokid|soundrop|tunecore|routenote|cd\s*baby|amuse\.io|landr|symphonic|ditto\s*music|"
+    r"lmr\s*covers|\bcovers\b|敲破蛋壳|讯飞音乐|万象凡音)",
+    re.IGNORECASE,
+)
+
+
+def classify_track_authenticity(
+    *,
+    title: str,
+    artist_name: str = "",
+    album_title: str = "",
+    version_tag: str = "",
+    channel_name: str = "",
+    copyright_text: str = "",
+    is_known_vocaloid_producer: bool = False,
+) -> Dict[str, Any]:
+    """
+    Authoritative Official vs. Derivative / Cover / Utaite / Instrumental Classifier:
+    Returns:
+      - `is_official_release` (bool): False for covers, utaite/doujin singers, piano/orchestra/music-box
+        arrangements, instrumentals, karaoke, meme parodies, and third-party `(From "...")` cover licenses.
+      - `is_verified_label` (bool): True ONLY when backed by a recognized record label / corporate `℗`
+        copyright, verified official channel, or established Vocaloid P主 (never for DIY self-published covers).
+      - `derivative_category` (Optional[str]): `"instrumental"` | `"cover_or_derivative"` | None
+      - `suggested_version_tag` (str): Accurate Traditional Chinese / canonical version label.
+    """
+    t_str = (title or "").strip()
+    art_str = (artist_name or "").strip()
+    alb_str = (album_title or "").strip()
+    ver_str = (version_tag or "").strip()
+    ch_str = (channel_name or "").strip()
+    copy_str = (copyright_text or "").strip()
+
+    # 1. Explicit Instrumental / Karaoke / Backing Track check
+    if re.search(
+        r"(?:(?<![a-z])(?:instrumental|off\s*vocal|karaoke)(?![a-z])|カラオケ|オフボーカル|伴奏|純音樂)",
+        f"{t_str} {ver_str}",
+        re.IGNORECASE,
+    ):
+        return {
+            "is_official_release": False,
+            "is_verified_label": False,
+            "derivative_category": "instrumental",
+            "suggested_version_tag": "伴奏 / Instrumental",
+        }
+
+    # 2. Explicit Derivative / Cover / Piano-Orchestra-MusicBox / Parody in Title, Version, Artist, or Copyright
+    has_bootleg_in_title = bool(re.search(r"\bbootleg\b", t_str, re.IGNORECASE))
+    has_derivative_title = bool(DERIVATIVE_TITLE_OR_TAG_RE.search(f"{t_str} {ver_str}"))
+    has_derivative_album = bool(
+        re.search(
+            r"(?:クラシカルアレンジ|plays\s+Vocaloid\s+Instrumental|オルゴール|Music\s*Box\s*Cover|"
+            r"歌ってみた|翻唱|二創|鋼琴編曲|[\(\[（【]\s*から\s*[\"“”'])",
+            alb_str,
+            re.IGNORECASE,
+        )
+    )
+    has_derivative_artist_or_copy = bool(
+        KNOWN_DERIVATIVE_ARTIST_OR_LABEL_RE.search(art_str)
+        or KNOWN_DERIVATIVE_ARTIST_OR_LABEL_RE.search(copy_str)
+    )
+
+    # 3. Check `℗` Copyright self-published status vs recognized record labels
+    cleaned_copy_owner = re.sub(r"^[℗©(P)(C)\s0-9\-/.,]+", "", copy_str, flags=re.IGNORECASE).strip()
+    norm_copy_owner = re.sub(r"[\W_]+", "", cleaned_copy_owner.lower())
+    norm_artist = re.sub(r"[\W_]+", "", art_str.lower())
+
+    is_diy_label = bool(DIY_DISTRIBUTOR_OR_MEME_LABEL_RE.search(copy_str))
+    is_self_copyrighted = bool(
+        norm_copy_owner
+        and norm_artist
+        and (
+            norm_copy_owner == norm_artist
+            or (len(norm_artist) >= 4 and norm_copy_owner in norm_artist)
+            or (len(norm_copy_owner) >= 4 and norm_artist in norm_copy_owner)
+        )
+    )
+    has_corporate_label = bool(
+        copy_str
+        and RECOGNIZED_RECORD_LABEL_RE.search(copy_str)
+        and not is_diy_label
+        and not has_derivative_artist_or_copy
+    )
+
+    # 4. Third-party `(From "<Anime/Game>")` cover-licensing check:
+    # Official anime/movie soundtracks are NEVER self-copyrighted under a solo YouTuber's name (`℗ Richmond Tang`).
+    m_from = ANIME_GAME_COVER_LICENSE_FROM_RE.search(f"{t_str} {alb_str}")
+    is_licensed_cover_from = False
+    if m_from:
+        from_work = m_from.group(1)
+        if is_self_copyrighted or is_diy_label:
+            is_licensed_cover_from = True
+        elif ANIME_GAME_IP_KEYWORDS_RE.search(from_work) and not has_corporate_label:
+            is_licensed_cover_from = True
+
+    if (
+        has_bootleg_in_title
+        or has_derivative_title
+        or has_derivative_album
+        or has_derivative_artist_or_copy
+        or is_licensed_cover_from
+        or (is_diy_label and not is_known_vocaloid_producer)
+    ):
+        return {
+            "is_official_release": False,
+            "is_verified_label": False,
+            "derivative_category": "cover_or_derivative",
+            "suggested_version_tag": "二創 / 翻唱音源",
+        }
+
+    # 5. Determine verified official channel / label status
+    ch_low = ch_str.lower()
+    has_verified_channel_signal = (
+        has_corporate_label
+        or is_known_vocaloid_producer
+        or (
+            not copy_str
+            and not is_self_copyrighted
+            and (" - topic" in ch_low or "official" in ch_low or "vevo" in ch_low)
+        )
+    )
+    if is_self_copyrighted and not is_known_vocaloid_producer and not has_corporate_label:
+        has_verified_channel_signal = False
+
+    return {
+        "is_official_release": True,
+        "is_verified_label": has_verified_channel_signal,
+        "derivative_category": None,
+        "suggested_version_tag": ver_str or "Official Studio Master",
+    }
 
 
 def calculate_heuristic_trust_score(
@@ -366,13 +591,38 @@ class DisambiguationService:
         Calculate both the Specification Heuristic Trust Score (+50 / +20*log10(views) / -40)
         and normalized [0.05..0.99] composite trust score for the UI badge.
         """
+        loaded_artist = track.__dict__.get("artist")
+        loaded_album = track.__dict__.get("album")
+        auth_check = classify_track_authenticity(
+            title=track.title or "",
+            artist_name=loaded_artist.name if loaded_artist else "",
+            album_title=loaded_album.title if loaded_album else "",
+            version_tag=track.version_tag or "",
+            channel_name=track.channel_name or "",
+            copyright_text=str((track.platform_publishers or {}).get("copyright") or ""),
+            is_known_vocaloid_producer=bool(
+                track.genre == "Vocaloid"
+                or (track.platform_publishers or {}).get("producer_credit")
+            ),
+        )
+        effective_official = bool(track.is_official_release and auth_check["is_official_release"])
+        effective_verified = bool(
+            effective_official
+            and (track.channel_verified and auth_check["is_verified_label"])
+        )
+
         heuristic = calculate_heuristic_trust_score(
             title=f"{track.title} {track.version_tag}",
-            channel_name=track.channel_name or "",
-            is_verified_or_topic=bool(track.channel_verified or track.is_official_release),
+            channel_name=track.channel_name or "" if effective_verified else "",
+            is_verified_or_topic=effective_verified,
             view_count=track.view_count or (track.crowd_upvotes * 5000),
             query=query,
         )
+        if not auth_check["is_official_release"] and heuristic["noise_penalty"] == 0:
+            # Apply -40 derivative penalty even for non-keyword cover channels (e.g. LMR Covers / self-published anime cover)
+            heuristic["noise_penalty"] = 40.0
+            heuristic["raw_heuristic_score"] = round(heuristic["raw_heuristic_score"] - 40.0, 2)
+            heuristic["penalties_applied"] = [*heuristic["penalties_applied"], "derivative_or_cover"]
 
         wilson = cls.wilson_lower_bound(track.crowd_upvotes, track.crowd_downvotes)
         completion = max(0.0, min(1.0, track.completion_rate))
@@ -392,7 +642,9 @@ class DisambiguationService:
             4,
         )
 
-        if heuristic["raw_heuristic_score"] >= 140 and track.is_official_release:
+        if not effective_official:
+            badge = "Derivative / Cover Stream"
+        elif heuristic["raw_heuristic_score"] >= 140 and effective_verified:
             badge = "Canonical Studio Master"
         elif heuristic["raw_heuristic_score"] >= 95:
             badge = "Crowd Verified Variant"
@@ -408,8 +660,8 @@ class DisambiguationService:
             "wilson_lower_bound": round(wilson, 4),
             "completion_rate": round(completion, 4),
             "duration_fidelity": round(duration_fidelity, 4),
-            "is_official_release": track.is_official_release,
-            "channel_verified": track.channel_verified,
+            "is_official_release": effective_official,
+            "channel_verified": effective_verified,
             "view_count": track.view_count,
             "crowd_upvotes": track.crowd_upvotes,
             "crowd_downvotes": track.crowd_downvotes,
@@ -902,6 +1154,8 @@ class DisambiguationService:
                 query=cleaned,
                 expected_duration_sec=reference_duration,
             )
+            if not include_unverified and not metrics["is_official_release"]:
+                continue
             sg_norm = (
                 affinity["subgenre_weights"].get(t.subgenre, 0.0) / max_sg_w
                 if has_personal_affinity

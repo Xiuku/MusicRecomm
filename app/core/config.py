@@ -122,15 +122,20 @@ class Settings(BaseSettings):
     GOOGLE_REDIRECT_URI: str = "http://localhost:8000/api/v1/auth/google/callback"
     GOOGLE_SCOPES: str = "https://www.googleapis.com/auth/youtube"
 
-    # LLM & Aggregation (Supports OpenAI, Gemini, DeepSeek, Groq, Ollama, or any OpenAI-compatible AI)
-    LLM_PROVIDER: str = "openai"  # "openai" | "gemini" | "deepseek" | "groq" | "ollama" | "custom"
+    # AI Decision & Guardrail Engine (Defaults to Google Gemini Decision 2 Single-Pass Decisions API)
+    # Supported LLM_PROVIDER: "gemini_decision" (default) | "gemini" | "openai" | "deepseek" | "groq" | "ollama" | "custom"
+    LLM_PROVIDER: str = "gemini_decision"
+    GEMINI_DECISIONS_API_URL: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
     LLM_BASE_URL: str = "https://api.openai.com/v1"
     LLM_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
     DEEPSEEK_API_KEY: str = ""
     GROQ_API_KEY: str = ""
-    LLM_MODEL: str = "gpt-4o-mini"
+    LLM_MODEL: str = "gemini-decision-2"
+    DECISION_BOUNDARY_THRESHOLD: float = 0.55
+    DECISION_CACHE_TTL_SECONDS: int = 43200  # 12 hours L1/L2 cache per seed_track_id
+    DECISION_MAX_CONCURRENT_REQUESTS: int = 16
     ODESLI_API_KEY: str = ""
 
     # Preview Service Settings

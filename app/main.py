@@ -14,6 +14,7 @@ from app.services.catalog_expansion import (
     start_catalog_scheduler_if_enabled,
     stop_catalog_scheduler,
 )
+from app.services.recommender import close_shared_llm_http_client
 
 __all__ = ["app", "ensure_postgresql_database_exists"]
 
@@ -26,6 +27,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await stop_catalog_scheduler()
+        await close_shared_llm_http_client()
 
 
 app = FastAPI(

@@ -53,6 +53,7 @@ from app.models.track import (
 from app.services.disambiguation import (
     PRODUCER_ALIAS_GROUPS,
     DisambiguationService,
+    classify_track_authenticity,
     parse_hashtags_and_text,
 )
 
@@ -70,7 +71,6 @@ APPLE_RSS_FEEDS: Tuple[Tuple[str, str, str], ...] = (
     ("jp", "J-Pop", "https://rss.marketingtools.apple.com/api/v2/jp/music/most-played/25/songs.json"),
     ("kr", "K-Pop", "https://rss.marketingtools.apple.com/api/v2/kr/music/most-played/25/songs.json"),
     ("us", "Western Pop", "https://rss.marketingtools.apple.com/api/v2/us/music/most-played/25/songs.json"),
-    ("tw", "Chinese Classic", "https://rss.marketingtools.apple.com/api/v2/tw/music/most-played/25/songs.json"),
 )
 
 KR_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
@@ -130,6 +130,7 @@ class NormalizedCandidateTrack:
     itunes_collection_id: Optional[str] = None
     itunes_country: str = "us"
     spotify_album_id: Optional[str] = None
+    copyright_text: str = ""
     producer_credit: Optional[Dict[str, Any]] = None
 
 
@@ -290,27 +291,29 @@ def classify_genre_and_subgenre(
             return "K-Pop", "K-Ballad / Band / OST", None
         return "K-Pop", "K-Pop Idol / Dance", None
 
-    # 3. J-Pop (Japanese Kana, JP region with CJK/JP genre, or known Vocaloid P主 solo/band unit)
+    # 3. J-Pop (Includes Anime/アニメ/動畫 across all store regions, Japanese Kana, or known Vocaloid P主 unit)
     if (
         "j-pop" in hint_low
         or "japanese" in hint_low
         or "anime" in hint_low
+        or "アニメ" in hint_low
+        or "動畫" in hint_low
+        or "动画" in hint_low
         or "kayokyoku" in hint_low
         or JP_KANA_RE.search(f"{title} {artist_name}")
         or matched_producer is not None
         or (c_low == "jp" and CJK_HAN_RE.search(f"{title} {artist_name}"))
     ):
-        if "anime" in combined or matched_producer is not None:
+        if any(k in combined for k in ("anime", "アニメ", "動畫", "动画")) or matched_producer is not None:
             return "J-Pop", "Anime J-Pop", matched_producer
         if "rock" in combined or "band" in combined:
             return "J-Pop", "J-Rock / Band Pop", matched_producer
         return "J-Pop", "J-Pop Mainstream", matched_producer
 
-    # 4. Chinese Classic / Mandopop / Cantopop / Taiwanese
-    if (
-        any(k in hint_low for k in ("mandopop", "cantopop", "chinese", "taiwan", "c-pop", "國語", "粵語", "台語"))
-        or c_low in ("tw", "hk")
-        or CJK_HAN_RE.search(f"{title} {artist_name}")
+    # 4. Chinese Classic / Mandopop / Cantopop / Taiwanese (Must contain CJK or explicit Chinese genre; never pure ASCII covers)
+    has_cjk_text = bool(CJK_HAN_RE.search(f"{title} {artist_name}"))
+    if has_cjk_text or any(
+        k in hint_low for k in ("mandopop", "cantopop", "chinese", "taiwan", "c-pop", "國語", "華語", "粵語", "台語")
     ):
         if "cantopop" in hint_low or c_low == "hk" or "粵" in combined:
             return "Chinese Classic", "Cantopop Golden Era", None
@@ -478,7 +481,14 @@ class CatalogExpansionService:
             if genre_override:
                 genre, subgenre = genre_override
 
-            is_variant = bool(VARIANT_NOISE_RE.search(title))
+            auth_res = classify_track_authenticity(
+                title=title,
+                artist_name=artist_name,
+                album_title=album_title,
+                is_known_vocaloid_producer=bool(prod_credit),
+            )
+            is_official = auth_res["is_official_release"]
+            is_verified = auth_res["is_verified_label"]
             results.append(
                 NormalizedCandidateTrack(
                     title=title,
@@ -493,11 +503,11 @@ class CatalogExpansionService:
                     spotify_id=item.get("id"),
                     preview_url=item.get("preview_url"),
                     cover_url=cover_url,
-                    view_count=est_views,
-                    channel_name=f"{artist_name} - Topic",
-                    version_tag="Community Variant" if is_variant else "Official Studio Master",
-                    is_official_release=not is_variant,
-                    channel_verified=not is_variant,
+                    view_count=est_views if is_official else min(est_views, 45_000),
+                    channel_name=f"{artist_name} - Topic" if is_verified else artist_name,
+                    version_tag=auth_res["suggested_version_tag"],
+                    is_official_release=is_official,
+                    channel_verified=is_verified,
                     source_platform="spotify",
                     spotify_album_id=album_obj.get("id"),
                     producer_credit=prod_credit,
@@ -512,9 +522,41 @@ class CatalogExpansionService:
             return ["jp"]
         if "k-pop" in g_low or KR_HANGUL_RE.search(search_text):
             return ["kr"]
-        if "chinese" in g_low or CJK_HAN_RE.search(search_text):
-            return ["tw", "jp"]
+        if "chinese" in g_low:
+            return ["tw", "hk"]
+        if CJK_HAN_RE.search(search_text):
+            # Query JP store first so Kanji anime/J-Pop titles fetch official Japanese masters first
+            return ["jp", "tw"]
         return ["us", "jp"]
+
+    @classmethod
+    async def _batch_fetch_itunes_album_copyrights(
+        cls,
+        client: httpx.AsyncClient,
+        collection_ids: List[str],
+        country: str,
+    ) -> Dict[str, str]:
+        """Batch-fetch `copyright` (`℗ ...`) metadata for iTunes albums in a single HTTP lookup."""
+        unique_ids = [cid for cid in dict.fromkeys(collection_ids) if cid and cid.isdigit()][:20]
+        if not unique_ids or not cls._consume_low_cost_budget(1):
+            return {}
+        try:
+            resp = await client.get(
+                ITUNES_LOOKUP_URL,
+                params={"id": ",".join(unique_ids), "country": country},
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
+                return {}
+            out: Dict[str, str] = {}
+            for row in resp.json().get("results") or []:
+                cid = str(row.get("collectionId") or "").strip()
+                copy_txt = str(row.get("copyright") or "").strip()
+                if cid and copy_txt:
+                    out[cid] = copy_txt
+            return out
+        except Exception:
+            return {}
 
     @classmethod
     async def _fetch_itunes_candidates(
@@ -551,6 +593,15 @@ class CatalogExpansionService:
                 items = resp.json().get("results") or []
             except Exception:
                 continue
+
+            col_ids_in_batch = [
+                str(it.get("collectionId"))
+                for it in items
+                if it.get("collectionId")
+            ]
+            copyright_map = await cls._batch_fetch_itunes_album_copyrights(
+                client, col_ids_in_batch, country
+            )
 
             for item in items:
                 tid = str(item.get("trackId") or "").strip()
@@ -589,9 +640,27 @@ class CatalogExpansionService:
                 if genre_override:
                     genre, subgenre = genre_override
 
-                is_variant = bool(VARIANT_NOISE_RE.search(title))
+                # Prevent post-2012 modern indie/meme uploads from entering `#中文老歌` (70–00年代經典金曲)
+                if genre == "Chinese Classic" and rel_year > 2012 and not re.search(
+                    r"(remaster|精選|經典|紀念|greatest\s*hits|collection)", album_title, re.IGNORECASE
+                ):
+                    continue
+
                 collection_id = (
                     str(item.get("collectionId")) if item.get("collectionId") else None
+                )
+                copy_txt = copyright_map.get(collection_id or "", "")
+                auth_res = classify_track_authenticity(
+                    title=title,
+                    artist_name=artist_name,
+                    album_title=album_title,
+                    copyright_text=copy_txt,
+                    is_known_vocaloid_producer=bool(prod_credit),
+                )
+                is_official = auth_res["is_official_release"]
+                is_verified = auth_res["is_verified_label"]
+                est_views = (
+                    850_000 if (is_official and is_verified) else 35_000 if is_official else 12_000
                 )
                 results.append(
                     NormalizedCandidateTrack(
@@ -606,14 +675,19 @@ class CatalogExpansionService:
                         apple_music_id=tid,
                         preview_url=item.get("previewUrl"),
                         cover_url=cover_url,
-                        view_count=850_000 if not is_variant else 95_000,
-                        channel_name=f"{artist_name} - Topic",
-                        version_tag="Community Variant" if is_variant else "Official Studio Master",
-                        is_official_release=not is_variant,
-                        channel_verified=not is_variant,
+                        view_count=est_views,
+                        channel_name=(
+                            copy_txt[:250]
+                            if copy_txt
+                            else (f"{artist_name} - Topic" if is_verified else artist_name)
+                        ),
+                        version_tag=auth_res["suggested_version_tag"],
+                        is_official_release=is_official,
+                        channel_verified=is_verified,
                         source_platform="itunes",
                         itunes_collection_id=collection_id,
                         itunes_country=country,
+                        copyright_text=copy_txt,
                         producer_credit=prod_credit,
                     )
                 )
@@ -659,6 +733,8 @@ class CatalogExpansionService:
 
         results: List[NormalizedCandidateTrack] = []
         for item in items:
+            if str(item.get("songType") or "Original") != "Original":
+                continue
             title = sanitize_user_text(item.get("defaultName") or item.get("name"), max_length=250, default="")
             dur_sec = int(item.get("lengthSeconds") or 210)
             if not is_valid_music_track(title, dur_sec):
@@ -705,14 +781,28 @@ class CatalogExpansionService:
                             cover_url = f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
                         break
 
-            favs = int(item.get("favoritedTimes") or 20)
-            rating = int(item.get("ratingScore") or 80)
-            est_views = max(45_000, favs * 1800 + rating * 450)
+            favs = int(item.get("favoritedTimes") or 0)
+            rating = int(item.get("ratingScore") or 0)
+            is_known_p = producer_name.strip().lower() in PRODUCER_CANONICAL_LOOKUP
+            if search_text.strip() and not is_known_p and favs < 5 and rating < 20:
+                # Skip obscure 0-favorite homonym uploads on free-text search
+                continue
+
+            est_views = max(4_000, favs * 1800 + rating * 400)
             subgenre = (
                 "Vocaloid Hall of Legend"
-                if est_views >= 2_500_000 or rel_year <= 2016
+                if est_views >= 2_500_000
                 else "Vocaloid Electro / Pop"
             )
+
+            auth_res = classify_track_authenticity(
+                title=title,
+                artist_name=producer_name,
+                album_title=album_title,
+                is_known_vocaloid_producer=is_known_p or favs >= 15 or rating >= 60,
+            )
+            is_official = auth_res["is_official_release"]
+            is_verified = bool(is_official and (is_known_p or favs >= 15 or rating >= 60))
 
             prod_credit = {
                 "producer": producer_name,
@@ -733,10 +823,14 @@ class CatalogExpansionService:
                     youtube_video_id=yt_id,
                     cover_url=cover_url,
                     view_count=est_views,
-                    channel_name=f"{producer_name} Official",
-                    version_tag=f"Vocaloid Original · {producer_name}",
-                    is_official_release=True,
-                    channel_verified=True,
+                    channel_name=f"{producer_name} Official" if is_verified else producer_name,
+                    version_tag=(
+                        f"Vocaloid Original · {producer_name}"
+                        if is_official
+                        else auth_res["suggested_version_tag"]
+                    ),
+                    is_official_release=is_official,
+                    channel_verified=is_verified,
                     source_platform="vocadb",
                     producer_credit=prod_credit,
                 )
@@ -1024,6 +1118,8 @@ class CatalogExpansionService:
                 publishers_payload["itunes_country"] = cand.itunes_country
             if cand.spotify_album_id:
                 publishers_payload["spotify_album_id"] = cand.spotify_album_id
+            if cand.copyright_text:
+                publishers_payload["copyright"] = cand.copyright_text
             if cand.producer_credit:
                 publishers_payload["producer_credit"] = cand.producer_credit
 
@@ -1226,7 +1322,7 @@ class CatalogExpansionService:
                     .where(Track.id == track_id)
                 )
                 seed = res.scalar_one_or_none()
-                if not seed or not seed.album:
+                if not seed or not seed.album or not seed.is_official_release:
                     return 0
 
                 alb_key = str(seed.album_id)
@@ -1267,7 +1363,14 @@ class CatalogExpansionService:
                                 timeout=8.0,
                             )
                             if l_resp.status_code == 200:
-                                for item in l_resp.json().get("results") or []:
+                                raw_results = l_resp.json().get("results") or []
+                                col_copy = str(pubs.get("copyright") or "")
+                                for row in raw_results:
+                                    if row.get("wrapperType") == "collection" and row.get("copyright"):
+                                        col_copy = str(row.get("copyright")).strip()
+                                        break
+
+                                for item in raw_results:
                                     if item.get("wrapperType") != "track":
                                         continue
                                     t_title = sanitize_user_text(
@@ -1276,6 +1379,15 @@ class CatalogExpansionService:
                                     dur_s = int((item.get("trackTimeMillis") or 210_000) // 1000)
                                     if not is_valid_music_track(t_title, dur_s):
                                         continue
+                                    auth_res = classify_track_authenticity(
+                                        title=t_title,
+                                        artist_name=seed.artist.name,
+                                        album_title=seed.album.title,
+                                        copyright_text=col_copy,
+                                        is_known_vocaloid_producer=bool(pubs.get("producer_credit")),
+                                    )
+                                    t_official = auth_res["is_official_release"]
+                                    t_verified = bool(t_official and seed.channel_verified and auth_res["is_verified_label"])
                                     raw_art = str(item.get("artworkUrl100") or "")
                                     sibling_candidates.append(
                                         NormalizedCandidateTrack(
@@ -1294,14 +1406,23 @@ class CatalogExpansionService:
                                                 if raw_art
                                                 else seed.cover_url
                                             ),
-                                            view_count=max(120_000, seed.view_count // 2),
-                                            channel_name=seed.channel_name,
-                                            version_tag="Official Studio Master",
-                                            is_official_release=True,
-                                            channel_verified=True,
+                                            view_count=(
+                                                max(120_000, seed.view_count // 2)
+                                                if t_official
+                                                else 15_000
+                                            ),
+                                            channel_name=col_copy[:250] if col_copy else seed.channel_name,
+                                            version_tag=(
+                                                "Official Studio Master"
+                                                if t_official
+                                                else auth_res["suggested_version_tag"]
+                                            ),
+                                            is_official_release=t_official,
+                                            channel_verified=t_verified,
                                             source_platform="itunes",
                                             itunes_collection_id=str(itunes_col_id),
                                             itunes_country=itunes_country,
+                                            copyright_text=col_copy,
                                             producer_credit=pubs.get("producer_credit"),
                                         )
                                     )
@@ -1322,6 +1443,14 @@ class CatalogExpansionService:
                                         dur_s = int((item.get("duration_ms") or 210_000) // 1000)
                                         if not is_valid_music_track(t_title, dur_s):
                                             continue
+                                        auth_res = classify_track_authenticity(
+                                            title=t_title,
+                                            artist_name=seed.artist.name,
+                                            album_title=seed.album.title,
+                                            is_known_vocaloid_producer=bool(pubs.get("producer_credit")),
+                                        )
+                                        t_official = auth_res["is_official_release"]
+                                        t_verified = bool(t_official and seed.channel_verified)
                                         sibling_candidates.append(
                                             NormalizedCandidateTrack(
                                                 title=t_title,
@@ -1337,11 +1466,19 @@ class CatalogExpansionService:
                                                 spotify_id=item.get("id"),
                                                 preview_url=item.get("preview_url"),
                                                 cover_url=seed.cover_url,
-                                                view_count=max(120_000, seed.view_count // 2),
+                                                view_count=(
+                                                    max(120_000, seed.view_count // 2)
+                                                    if t_official
+                                                    else 15_000
+                                                ),
                                                 channel_name=seed.channel_name,
-                                                version_tag="Official Studio Master",
-                                                is_official_release=True,
-                                                channel_verified=True,
+                                                version_tag=(
+                                                    "Official Studio Master"
+                                                    if t_official
+                                                    else auth_res["suggested_version_tag"]
+                                                ),
+                                                is_official_release=t_official,
+                                                channel_verified=t_verified,
                                                 source_platform="spotify",
                                                 spotify_album_id=str(spotify_alb_id),
                                                 producer_credit=pubs.get("producer_credit"),
@@ -1424,7 +1561,16 @@ class CatalogExpansionService:
                                 timeout=8.0,
                             )
                             if l_resp.status_code == 200:
-                                for item in l_resp.json().get("results") or []:
+                                l_items = l_resp.json().get("results") or []
+                                col_ids_rss = [
+                                    str(it.get("collectionId"))
+                                    for it in l_items
+                                    if it.get("collectionId")
+                                ]
+                                rss_copy_map = await cls._batch_fetch_itunes_album_copyrights(
+                                    http_client, col_ids_rss, country_code
+                                )
+                                for item in l_items:
                                     if item.get("wrapperType") != "track":
                                         continue
                                     title = sanitize_user_text(
@@ -1459,6 +1605,25 @@ class CatalogExpansionService:
                                         country_hint=country_code,
                                         release_year=rel_year,
                                     )
+                                    if g_name == "Chinese Classic" and rel_year > 2012:
+                                        continue
+                                    col_id_str = (
+                                        str(item.get("collectionId"))
+                                        if item.get("collectionId")
+                                        else None
+                                    )
+                                    copy_txt = rss_copy_map.get(col_id_str or "", "")
+                                    auth_res = classify_track_authenticity(
+                                        title=title,
+                                        artist_name=artist_name,
+                                        album_title=album_title,
+                                        copyright_text=copy_txt,
+                                        is_known_vocaloid_producer=bool(p_cred),
+                                    )
+                                    is_off = auth_res["is_official_release"]
+                                    is_ver = auth_res["is_verified_label"]
+                                    if not is_off:
+                                        continue
                                     collected.append(
                                         NormalizedCandidateTrack(
                                             title=title,
@@ -1478,18 +1643,19 @@ class CatalogExpansionService:
                                                 if raw_art
                                                 else None
                                             ),
-                                            view_count=1_500_000,
-                                            channel_name=f"{artist_name} - Topic",
-                                            version_tag="Official Studio Master",
-                                            is_official_release=True,
-                                            channel_verified=True,
-                                            source_platform="itunes",
-                                            itunes_collection_id=(
-                                                str(item.get("collectionId"))
-                                                if item.get("collectionId")
-                                                else None
+                                            view_count=1_500_000 if is_ver else 65_000,
+                                            channel_name=(
+                                                copy_txt[:250]
+                                                if copy_txt
+                                                else (f"{artist_name} - Topic" if is_ver else artist_name)
                                             ),
+                                            version_tag=auth_res["suggested_version_tag"],
+                                            is_official_release=is_off,
+                                            channel_verified=is_ver,
+                                            source_platform="itunes",
+                                            itunes_collection_id=col_id_str,
                                             itunes_country=country_code,
+                                            copyright_text=copy_txt,
                                             producer_credit=p_cred,
                                         )
                                     )

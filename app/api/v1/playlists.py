@@ -156,6 +156,44 @@ async def resolve_and_cache_spotify_track_id(
             await db.commit()
         return existing
 
+    # Keyless cross-platform resolution via Odesli (Songlink) when track has Apple Music or YouTube ID
+    g_low = (track.genre or "").lower()
+    apple_country = str((track.platform_publishers or {}).get("itunes_country") or (
+        "tw" if "chinese" in g_low else "kr" if "k-pop" in g_low else "us" if "western" in g_low else "jp"
+    ))
+    source_lookup_url = (
+        f"https://music.apple.com/{apple_country}/song/{track.apple_music_id}"
+        if track.apple_music_id
+        else (
+            f"https://www.youtube.com/watch?v={track.youtube_video_id}"
+            if track.youtube_video_id
+            else None
+        )
+    )
+    if source_lookup_url:
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                od_resp = await client.get(
+                    "https://api.song.link/v1-alpha.1/links",
+                    params={"url": source_lookup_url},
+                )
+                if od_resp.status_code == 200:
+                    sp_link = (
+                        ((od_resp.json().get("linksByPlatform") or {}).get("spotify") or {}).get("url")
+                        or ""
+                    )
+                    m_sp = SPOTIFY_URL_EXTRACT_RE.search(sp_link)
+                    if m_sp and SPOTIFY_ID_RE.match(m_sp.group(1)):
+                        sid = m_sp.group(1)
+                        track.spotify_id = sid
+                        links = dict(track.platform_links_cache or {})
+                        links["spotify"] = f"https://open.spotify.com/track/{sid}"
+                        track.platform_links_cache = links
+                        await db.commit()
+                        return sid
+        except Exception:
+            pass
+
     if access_token.startswith("sandbox_"):
         return track.spotify_id
 
@@ -243,7 +281,11 @@ async def one_click_add_to_playlist(
             if platform_norm == "google"
             else None
         )
-        resolved_sp = _extract_valid_spotify_id(track)
+        resolved_sp = _extract_valid_spotify_id(track) or (
+            await resolve_and_cache_spotify_track_id(db, track, access_token)
+            if platform_norm == "spotify"
+            else None
+        )
         external_url = (
             f"https://open.spotify.com/track/{resolved_sp}"
             if platform_norm == "spotify" and resolved_sp

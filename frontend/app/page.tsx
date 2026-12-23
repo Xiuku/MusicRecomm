@@ -150,6 +150,7 @@ const translateBadge = (badge?: string) => {
   if (!badge) return "官方正版音源";
   if (badge === "Canonical Studio Master") return "官方正版母帶";
   if (badge === "Crowd Verified Variant") return "社群精選版本";
+  if (badge === "Derivative / Cover Stream") return "二創 / 翻唱音源";
   if (badge === "Low-Trust / Unverified Stream") return "非官方變體音源";
   return badge;
 };
