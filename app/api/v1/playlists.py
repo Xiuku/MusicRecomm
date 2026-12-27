@@ -10,12 +10,19 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import settings
 from app.core.security import get_current_user, sanitize_user_text
 from app.models.base import get_db
 from app.models.history import UserHistory
 from app.models.track import Album, Track, normalize_music_text
 from app.models.user import User, UserPlatformAuth
-from app.services.disambiguation import DisambiguationService
+from app.services.catalog_expansion import CatalogExpansionService, _has_real_credential
+from app.services.disambiguation import (
+    SEARCH_EXPANSION_MAP,
+    DisambiguationService,
+    channel_matches_artist,
+    classify_track_authenticity,
+)
 from app.services.oauth_service import get_valid_platform_token
 
 router = APIRouter(prefix="/playlists", tags=["One-Click Add to Spotify & YouTube Music Playlists"])
@@ -23,8 +30,278 @@ router = APIRouter(prefix="/playlists", tags=["One-Click Add to Spotify & YouTub
 SPOTIFY_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
 YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 PLAYLIST_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
-SPOTIFY_URL_EXTRACT_RE = re.compile(r"open\.spotify\.com/track/([A-Za-z0-9]{22})")
+SPOTIFY_URL_EXTRACT_RE = re.compile(r"open\.spotify\.com/(?:intl-[a-z-]+/)?track/([A-Za-z0-9]{22})")
 YOUTUBE_URL_EXTRACT_RE = re.compile(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})")
+
+NON_BILINGUAL_RHS_MODIFIER_RE = re.compile(
+    r"^(?:single|ep|live|acoustic|instrumental|off\s*vocal|remix|remaster(?:ed)?|ver\.?|version|"
+    r".*\b(?:ver\.?|version|live|edition|mix|edit)\b)$",
+    re.IGNORECASE,
+)
+TITLE_NOISE_STRIP_RE = re.compile(
+    r"(?:【[^】]*(?:official|mv|pv|video|audio|オリジナル)[^】]*】|"
+    r"\[[^\]]*(?:official|mv|pv|video|audio)[^\]]*\]|"
+    r"\([^\)]*(?:official\s*(?:mv|music\s*video|video|audio))[^\)]*\))",
+    re.IGNORECASE,
+)
+UNWANTED_COVER_VARIANT_RE = re.compile(
+    r"(?:"
+    r"歌ってみた|弾いてみた|叩いてみた|踊ってみた|翻唱|二創|二次創作|合唱版|空耳|"
+    r"歌唱カバー|[\(\[（【]\s*カバー\s*[\)\]）】]|"
+    r"\bcovered\s+by\b|(?<![a-z])covers?(?![a-z])|\btribute\b|\bparody\b|"
+    r"ベース\s*tab|ギター\s*tab|(?<![a-z])tabs?(?![a-z])|"
+    r"\bcrossover\b|\bmashup\b|\breaction\b|animesong\s*cover|j-?pop\s*remake|"
+    r"(?<![a-z])(?:instrumental|off\s*vocal|karaoke|sped\s*up|slowed|nightcore|8d\s*audio|8-?bit|lofi|lo-fi)(?![a-z])|"
+    r"カラオケ|オフボーカル|伴奏|純音樂|演奏版|鋼琴編曲|鋼琴版|オルゴール|music\s*box|"
+    r"中日歌詞|羅馬拼音|가사|해석|lyrics\s*video"
+    r")",
+    re.IGNORECASE,
+)
+LIVE_MARKER_RE = re.compile(r"(?:(?<![a-z])live(?![a-z])|ライブ|budokan|武道館|tour\b|first\s*take)", re.IGNORECASE)
+ACOUSTIC_MARKER_RE = re.compile(r"(?:(?<![a-z])acoustic(?![a-z])|弾き語り|アコースティック)", re.IGNORECASE)
+SYNTHETIC_BUCKET_ALBUM_RE = re.compile(
+    r"(?:\bvocaloid\s+works$|\bsingles$|^hatsune\s+miku\s+official\s+39ch$|10-year\s+music\s+library)",
+    re.IGNORECASE,
+)
+
+
+def _format_spotify_api_error(status_code: int, body_text: str, action_label: str) -> HTTPException:
+    body_low = (body_text or "").lower()
+    if status_code == 403 and "active premium subscription required" in body_low:
+        return HTTPException(
+            status_code=400,
+            detail=(
+                "Spotify 官方 API 限制（403）：自 2026 年起，Spotify 要求建立開發者應用程式的擁有者主帳號"
+                "（SPOTIFY_CLIENT_ID 持有者）必須具備有效的 Spotify Premium 訂閱，方能呼叫曲目搜尋與歌單寫入 API。"
+                "請確認開發者主帳號已啟用 Premium（訂閱狀態變更後約需數小時生效）。"
+            ),
+        )
+    if status_code == 403 and (
+        "not registered" in body_low
+        or "developer.spotify.com" in body_low
+        or "user may not be registered" in body_low
+    ):
+        return HTTPException(
+            status_code=400,
+            detail=(
+                "Spotify 開發測試模式限制（403）：請先於 Spotify Developer Dashboard 的 "
+                "「Users and Access」將您目前登入的 Spotify 信箱加入測試使用者白名單。"
+            ),
+        )
+    if status_code == 401:
+        return HTTPException(
+            status_code=401,
+            detail="Spotify 授權已過期或失效，請重新點擊連結授權。",
+        )
+    return HTTPException(
+        status_code=400,
+        detail=f"{action_label}：{body_text[:240]}",
+    )
+
+
+def _sanitize_search_phrase(text_val: str) -> str:
+    """Replace hyphens/dashes with spaces so `-word` never acts as a boolean NOT operator in Spotify/YouTube search."""
+    cleaned = TITLE_NOISE_STRIP_RE.sub(" ", text_val or "")
+    cleaned = re.sub(r"[-–—／/|｜]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _extract_core_title_variants(raw_title: str) -> List[str]:
+    """
+    Extract canonical title variants for matching & search:
+      - `"晩餐歌 - Bansanka"` -> `["晩餐歌", "Bansanka", "晩餐歌 Bansanka"]`
+      - `"カラカラ -We will B- Live ver."` -> `["カラカラ We will B Live ver.", "カラカラ"]`
+    """
+    base = TITLE_NOISE_STRIP_RE.sub(" ", (raw_title or "").strip()).strip()
+    variants: List[str] = []
+
+    def _add(v: str) -> None:
+        s = re.sub(r"\s+", " ", v).strip()
+        if s and s not in variants:
+            variants.append(s)
+
+    if " - " in base:
+        lhs, rhs = [p.strip() for p in base.split(" - ", 1)]
+        if lhs and rhs and not NON_BILINGUAL_RHS_MODIFIER_RE.match(rhs):
+            has_non_ascii_lhs = any(ord(c) > 127 for c in lhs)
+            has_ascii_rhs = all(ord(c) < 128 for c in rhs)
+            if has_non_ascii_lhs and has_ascii_rhs:
+                _add(lhs)
+                _add(rhs)
+
+    # Base song title stripped of `-We will B- Live ver.` or `(Acoustic Version)` for core title verification
+    stripped_mod = re.sub(r"\s*-[^-]+-\s*(?:live\s*ver\.?|live\s*version)?$", "", base, flags=re.IGNORECASE).strip()
+    stripped_mod = re.sub(r"\s*[\(\[（【][^)\]）】]*(?:ver\.?|version|feat\.?|ft\.?|live|acoustic)[^)\]）】]*[\)\]）】]", "", stripped_mod, flags=re.IGNORECASE).strip()
+
+    _add(_sanitize_search_phrase(base))
+    if stripped_mod and stripped_mod != base:
+        _add(_sanitize_search_phrase(stripped_mod))
+    _add(base)
+    return variants
+
+
+def _get_expected_artist_aliases(track: Track) -> Set[str]:
+    raw_name = (track.artist.name if track.artist else "").strip()
+    aliases: Set[str] = set()
+    if raw_name:
+        for base_k in {raw_name.lower(), raw_name.rstrip(".").lower()}:
+            if base_k:
+                aliases.add(base_k)
+                for exp in SEARCH_EXPANSION_MAP.get(base_k, []):
+                    aliases.add(exp.lower())
+
+    pubs = track.platform_publishers or {}
+    prod_cred = pubs.get("producer_credit") or {}
+    for p_field in ("producer", "producer_name", "producer_key"):
+        pv = str(prod_cred.get(p_field) or "").strip().lower()
+        if pv:
+            aliases.add(pv)
+            for exp in SEARCH_EXPANSION_MAP.get(pv, []):
+                aliases.add(exp.lower())
+    for pa in prod_cred.get("aliases") or []:
+        if pa:
+            aliases.add(str(pa).strip().lower())
+    return {a for a in aliases if a}
+
+
+def _candidate_matches_track_artist(
+    track: Track,
+    cand_artists: List[str],
+    cand_channel: str = "",
+) -> bool:
+    expected_aliases = _get_expected_artist_aliases(track)
+    if not expected_aliases:
+        return True
+
+    norm_expected = {normalize_music_text(a) for a in expected_aliases if normalize_music_text(a)}
+    sources = [a for a in cand_artists if a] + ([cand_channel] if cand_channel else [])
+
+    for src in sources:
+        src_clean = re.sub(r"\s*-\s*topic$", "", src.strip(), flags=re.IGNORECASE)
+        norm_src = normalize_music_text(src_clean)
+        if not norm_src:
+            continue
+        for ne in norm_expected:
+            if norm_src == ne:
+                return True
+            if len(ne) >= 3 and (ne in norm_src or (len(norm_src) >= 3 and norm_src in ne)):
+                return True
+        if track.artist and channel_matches_artist(src, track.artist.name):
+            return True
+    return False
+
+
+def _score_platform_track_candidate(
+    *,
+    track: Track,
+    cand_title: str,
+    cand_artists: List[str],
+    cand_album: str = "",
+    cand_channel: str = "",
+    cand_duration_sec: Optional[int] = None,
+    allow_title_embedded_artist: bool = False,
+) -> Optional[float]:
+    """
+    Strictly verify & score a Spotify or YouTube Music track candidate against `track`.
+    Returns `None` (hard reject) if the candidate is a cover/karaoke/TAB/mashup, belongs to
+    a different artist (e.g. a cover singer), or fails to match the core song title!
+    """
+    if not cand_title:
+        return None
+
+    seed_text = f"{track.title or ''} {track.version_tag or ''} {track.album.title if track.album else ''}"
+    cand_combined = f"{cand_title} {cand_album}"
+
+    # 1. Anti-cover / anti-TAB / anti-karaoke / anti-mashup guard for official tracks
+    if track.is_official_release:
+        m_cov = UNWANTED_COVER_VARIANT_RE.search(cand_combined)
+        if m_cov and not UNWANTED_COVER_VARIANT_RE.search(seed_text):
+            return None
+        for a_str in cand_artists + ([cand_channel] if cand_channel else []):
+            if re.search(r"(?:karaoke|カラオケ|オルゴール|music\s*box|\bcovers?\b|歌ってみた|翻唱)", a_str, re.IGNORECASE):
+                return None
+
+    # 2. Artist ownership verification (blocks same-named songs or covers by other singers!)
+    artist_ok = _candidate_matches_track_artist(track, cand_artists, cand_channel)
+    if not artist_ok and allow_title_embedded_artist:
+        # For official MVs on label channels (e.g. Aniplex / TOHO animation), check if expected artist is explicitly credited in MV title
+        expected_aliases = _get_expected_artist_aliases(track)
+        is_trusted_label_ch = bool(
+            re.search(r"(?:aniplex|toho|sony|avex|lantis|pony\s*canyon|king|victor|warner|universal|official)", cand_channel, re.IGNORECASE)
+        )
+        if is_trusted_label_ch:
+            norm_ct = normalize_music_text(cand_title)
+            artist_ok = any(
+                len(normalize_music_text(al)) >= 3 and normalize_music_text(al) in norm_ct
+                for al in expected_aliases
+            )
+    if not artist_ok:
+        return None
+
+    # 3. Core title match verification (prevents mapping 6 different album songs to one popular single!)
+    norm_cand_title = normalize_music_text(TITLE_NOISE_STRIP_RE.sub(" ", cand_title))
+    if not norm_cand_title:
+        return None
+
+    title_variants = _extract_core_title_variants(track.title)
+    best_title_score = 0.0
+    for idx, tv in enumerate(title_variants):
+        norm_tv = normalize_music_text(tv)
+        if not norm_tv:
+            continue
+        if norm_cand_title == norm_tv:
+            best_title_score = max(best_title_score, 65.0 - idx * 2.0)
+        elif len(norm_tv) >= 2 and norm_tv in norm_cand_title:
+            best_title_score = max(best_title_score, 45.0 - idx * 2.0)
+        elif len(norm_cand_title) >= 3 and norm_cand_title in norm_tv:
+            best_title_score = max(best_title_score, 35.0 - idx * 2.0)
+
+    if best_title_score <= 0.0:
+        return None
+
+    score = best_title_score
+
+    # 4. Topic / Official channel & Album alignment bonuses
+    if " - topic" in (cand_channel or "").lower():
+        score += 25.0
+    if track.album and cand_album:
+        norm_seed_alb = normalize_music_text(re.sub(r"\s*-\s*(?:single|ep)$", "", track.album.title, flags=re.IGNORECASE))
+        norm_cand_alb = normalize_music_text(re.sub(r"\s*-\s*(?:single|ep)$", "", cand_album, flags=re.IGNORECASE))
+        if norm_seed_alb and norm_cand_alb:
+            if norm_seed_alb == norm_cand_alb:
+                score += 24.0
+            elif norm_seed_alb in norm_cand_alb or norm_cand_alb in norm_seed_alb:
+                score += 12.0
+
+    # 5. Studio vs Live / Acoustic alignment
+    seed_is_live = bool(LIVE_MARKER_RE.search(seed_text))
+    cand_is_live = bool(LIVE_MARKER_RE.search(cand_combined))
+    if seed_is_live and cand_is_live:
+        score += 22.0
+    elif not seed_is_live and cand_is_live:
+        score -= 22.0
+    elif seed_is_live and not cand_is_live:
+        score -= 12.0
+
+    seed_is_acoustic = bool(ACOUSTIC_MARKER_RE.search(seed_text))
+    cand_is_acoustic = bool(ACOUSTIC_MARKER_RE.search(cand_combined))
+    if seed_is_acoustic and cand_is_acoustic:
+        score += 22.0
+    elif not seed_is_acoustic and cand_is_acoustic:
+        score -= 22.0
+
+    # 6. Duration sanity check (rejects 1-hour mixes or short 30s teasers)
+    if cand_duration_sec and cand_duration_sec > 0:
+        if cand_duration_sec < 45 or cand_duration_sec > 720:
+            return None
+        if track.duration_seconds and track.duration_seconds > 0:
+            diff = abs(cand_duration_sec - track.duration_seconds)
+            if diff <= 15:
+                score += 12.0
+            elif diff > 95:
+                score -= 25.0
+
+    return score
 
 
 class OneClickAddRequest(BaseModel):
@@ -61,8 +338,71 @@ def _extract_valid_youtube_id(track: Track) -> Optional[str]:
     return None
 
 
-def _ytdlp_search_official_video_id(query: str) -> Optional[str]:
-    """Zero-API-quota fallback resolver using yt-dlp flat extraction (`ytsearch1:`)."""
+def _resolve_verified_ytmusic_or_ytdlp_sync(track: Track) -> Optional[str]:
+    """
+    Zero-API-quota verified YouTube Music official track resolver:
+      1. Primary: `ytmusicapi.YTMusic().search(..., filter="songs")` (Official Art Tracks / Topic Masters)
+      2. Secondary: `ytmusicapi.YTMusic().search(..., filter="videos")` (Official Artist / Vocaloid MVs)
+      3. Tertiary: `yt-dlp` `ytsearch5:` multi-candidate scan
+    Every single candidate is strictly verified by `_score_platform_track_candidate` to block covers,
+    TAB videos, wrong artists, and duplicate fallback songs.
+    """
+    artist_name = (track.artist.name if track.artist else "").strip()
+    search_artist = "初音ミク" if artist_name.lower() == "miku" else artist_name
+    title_variants = _extract_core_title_variants(track.title)
+    primary_q = f"{search_artist} {title_variants[0]}".strip() if title_variants else f"{search_artist} {track.title}".strip()
+    primary_q = _sanitize_search_phrase(primary_q)
+
+    best_vid: Optional[str] = None
+    best_score: float = -999.0
+
+    # 1 & 2: Official YouTube Music catalog (`songs` first, then `videos` if no verified song found)
+    try:
+        from ytmusicapi import YTMusic  # type: ignore
+
+        ytm = YTMusic()
+        queries_to_try = [primary_q]
+        if len(title_variants) >= 2:
+            alt_q = _sanitize_search_phrase(f"{search_artist} {title_variants[1]}")
+            if alt_q and alt_q not in queries_to_try:
+                queries_to_try.append(alt_q)
+
+        for flt in ("songs", "videos"):
+            for q_str in queries_to_try:
+                hits = ytm.search(q_str, filter=flt, limit=8) or []
+                for h in hits:
+                    vid = str(h.get("videoId") or "").strip()
+                    if not YOUTUBE_VIDEO_ID_RE.match(vid):
+                        continue
+                    c_artists = [
+                        str(a.get("name") or "").strip()
+                        for a in (h.get("artists") or [])
+                        if a.get("name")
+                    ]
+                    c_album = str((h.get("album") or {}).get("name") or "")
+                    c_dur = h.get("duration_seconds")
+                    sc = _score_platform_track_candidate(
+                        track=track,
+                        cand_title=str(h.get("title") or ""),
+                        cand_artists=c_artists,
+                        cand_album=c_album,
+                        cand_channel=(f"{c_artists[0]} - Topic" if flt == "songs" and c_artists else (c_artists[0] if c_artists else "")),
+                        cand_duration_sec=int(c_dur) if isinstance(c_dur, (int, float)) else None,
+                        allow_title_embedded_artist=(flt == "videos"),
+                    )
+                    if sc is not None:
+                        effective_sc = sc + (15.0 if flt == "songs" else 0.0)
+                        if effective_sc > best_score:
+                            best_score = effective_sc
+                            best_vid = vid
+                if best_vid is not None and flt == "songs":
+                    return best_vid
+            if best_vid is not None:
+                return best_vid
+    except Exception:
+        pass
+
+    # 3. Fallback: yt-dlp `ytsearch5:` (inspects 5 candidates with anti-cover & artist check, NEVER blind ytsearch1)
     try:
         import yt_dlp  # type: ignore
 
@@ -73,14 +413,80 @@ def _ytdlp_search_official_video_id(query: str) -> Optional[str]:
             "skip_download": True,
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"ytsearch1:{query}", download=False)
-            entries = info.get("entries") or []
-            if entries and entries[0].get("id"):
-                vid = str(entries[0]["id"]).strip()
-                if YOUTUBE_VIDEO_ID_RE.match(vid):
-                    return vid
+            info = ydl.extract_info(f"ytsearch5:{primary_q}", download=False)
+            for entry in (info.get("entries") or []):
+                vid = str(entry.get("id") or "").strip()
+                if not YOUTUBE_VIDEO_ID_RE.match(vid):
+                    continue
+                ch = str(entry.get("channel") or entry.get("uploader") or "")
+                dur = entry.get("duration")
+                sc = _score_platform_track_candidate(
+                    track=track,
+                    cand_title=str(entry.get("title") or ""),
+                    cand_artists=[ch] if ch else [],
+                    cand_channel=ch,
+                    cand_duration_sec=int(dur) if isinstance(dur, (int, float)) else None,
+                    allow_title_embedded_artist=True,
+                )
+                if sc is not None and sc > best_score:
+                    best_score = sc
+                    best_vid = vid
     except Exception:
         pass
+
+    return best_vid
+
+
+async def _resolve_verified_youtube_id_async(
+    track: Track,
+    access_token: str,
+) -> Optional[str]:
+    vid = await asyncio.to_thread(_resolve_verified_ytmusic_or_ytdlp_sync, track)
+    if vid:
+        return vid
+
+    # Authenticated YouTube Data API v3 multi-candidate fallback (strictly verified against covers!)
+    if not access_token.startswith("sandbox_"):
+        artist_name = (track.artist.name if track.artist else "").strip()
+        title_variants = _extract_core_title_variants(track.title)
+        q_str = _sanitize_search_phrase(
+            f"{artist_name} {title_variants[0] if title_variants else track.title}"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(
+                    "https://www.googleapis.com/youtube/v3/search",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    params={
+                        "part": "snippet",
+                        "q": q_str,
+                        "type": "video",
+                        "videoCategoryId": "10",
+                        "maxResults": 6,
+                    },
+                )
+                if resp.status_code == 200:
+                    best_v: Optional[str] = None
+                    best_sc = -999.0
+                    for item in resp.json().get("items") or []:
+                        cand = (item.get("id") or {}).get("videoId")
+                        if not cand or not YOUTUBE_VIDEO_ID_RE.match(cand):
+                            continue
+                        snip = item.get("snippet") or {}
+                        ch_title = str(snip.get("channelTitle") or "")
+                        sc = _score_platform_track_candidate(
+                            track=track,
+                            cand_title=str(snip.get("title") or ""),
+                            cand_artists=[ch_title] if ch_title else [],
+                            cand_channel=ch_title,
+                            allow_title_embedded_artist=True,
+                        )
+                        if sc is not None and sc > best_sc:
+                            best_sc = sc
+                            best_v = cand
+                    return best_v
+        except Exception:
+            pass
     return None
 
 
@@ -90,8 +496,8 @@ async def resolve_and_cache_youtube_video_id(
     access_token: str,
 ) -> Optional[str]:
     """
-    Ensure `track.youtube_video_id` is a valid 11-character YouTube Video ID before inserting
-    into a YouTube / YouTube Music playlist, caching any newly resolved ID in PostgreSQL!
+    Ensure `track.youtube_video_id` is a verified official 11-character YouTube Video ID
+    before inserting into a YouTube / YouTube Music playlist, caching any newly resolved ID in PostgreSQL.
     """
     existing = _extract_valid_youtube_id(track)
     if existing:
@@ -100,36 +506,7 @@ async def resolve_and_cache_youtube_video_id(
             await db.commit()
         return existing
 
-    artist_name = track.artist.name if track.artist else ""
-    query = f"{artist_name} {track.title} Official Audio".strip()
-
-    # 1. Zero-quota fast resolution via yt-dlp flat metadata lookup
-    vid = await asyncio.to_thread(_ytdlp_search_official_video_id, query)
-
-    # 2. Fallback to authenticated YouTube Data API v3 search if needed
-    if not vid and not access_token.startswith("sandbox_"):
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.get(
-                    "https://www.googleapis.com/youtube/v3/search",
-                    headers={"Authorization": f"Bearer {access_token}"},
-                    params={
-                        "part": "id",
-                        "q": query,
-                        "type": "video",
-                        "videoCategoryId": "10",
-                        "maxResults": 1,
-                    },
-                )
-                if resp.status_code == 200:
-                    items = resp.json().get("items") or []
-                    if items:
-                        cand = (items[0].get("id") or {}).get("videoId")
-                        if cand and YOUTUBE_VIDEO_ID_RE.match(cand):
-                            vid = cand
-        except Exception:
-            pass
-
+    vid = await _resolve_verified_youtube_id_async(track, access_token)
     if vid:
         track.youtube_video_id = vid
         links = dict(track.platform_links_cache or {})
@@ -140,14 +517,173 @@ async def resolve_and_cache_youtube_video_id(
     return vid
 
 
+def _build_spotify_search_queries(track: Track) -> List[str]:
+    queries: List[str] = []
+    if track.isrc and track.isrc.strip():
+        queries.append(f"isrc:{track.isrc.strip()}")
+
+    raw_artist = (track.artist.name if track.artist else "").strip()
+    clean_artist = "初音ミク" if raw_artist.lower() == "miku" else raw_artist.rstrip(".")
+    title_variants = _extract_core_title_variants(track.title)
+
+    for tv in title_variants[:2]:
+        clean_tv = _sanitize_search_phrase(tv)
+        if not clean_tv:
+            continue
+        q_quoted = f'"{clean_tv}" "{clean_artist}"' if clean_artist else f'"{clean_tv}"'
+        if q_quoted not in queries:
+            queries.append(q_quoted)
+        q_plain = f"{clean_tv} {clean_artist}".strip()
+        if q_plain and q_plain not in queries:
+            queries.append(q_plain)
+
+    return queries[:4]
+
+
+async def _resolve_verified_spotify_id_async(
+    track: Track,
+    access_token: str,
+) -> Optional[str]:
+    """
+    Multi-stage anti-cover Spotify Track ID resolver:
+      1. Returns existing valid 22-char `spotify_id` if present.
+      2. Queries Odesli if `ODESLI_API_KEY` is configured.
+      3. Queries Spotify `/v1/search` (`limit=10`) with bilingual hyphen-sanitized queries and
+         scores every candidate via `_score_platform_track_candidate` to reject covers & wrong artists.
+      4. Surfaces a clear `HTTPException(400)` if Spotify blocks `/v1/search` with HTTP 403
+         (`Active premium subscription required for the owner of the app`).
+    """
+    existing = _extract_valid_spotify_id(track)
+    if existing:
+        return existing
+
+    # 1. Cross-platform resolution via Odesli when ODESLI_API_KEY is configured
+    if _has_real_credential(settings.ODESLI_API_KEY):
+        g_low = (track.genre or "").lower()
+        apple_country = str(
+            (track.platform_publishers or {}).get("itunes_country")
+            or ("tw" if "chinese" in g_low else "kr" if "k-pop" in g_low else "us" if "western" in g_low else "jp")
+        )
+        source_lookup_url = (
+            f"https://music.apple.com/{apple_country}/song/{track.apple_music_id}"
+            if track.apple_music_id
+            else (
+                f"https://www.youtube.com/watch?v={track.youtube_video_id}"
+                if track.youtube_video_id
+                else None
+            )
+        )
+        if source_lookup_url:
+            try:
+                async with httpx.AsyncClient(timeout=6.0) as client:
+                    od_resp = await client.get(
+                        "https://api.song.link/v1-alpha.1/links",
+                        params={"url": source_lookup_url, "key": settings.ODESLI_API_KEY.strip()},
+                    )
+                    if od_resp.status_code == 200:
+                        sp_link = (
+                            ((od_resp.json().get("linksByPlatform") or {}).get("spotify") or {}).get("url")
+                            or ""
+                        )
+                        m_sp = SPOTIFY_URL_EXTRACT_RE.search(sp_link)
+                        if m_sp and SPOTIFY_ID_RE.match(m_sp.group(1)):
+                            return m_sp.group(1)
+            except Exception:
+                pass
+
+    if access_token.startswith("sandbox_"):
+        return track.spotify_id
+
+    queries = _build_spotify_search_queries(track)
+    tokens_to_try = [access_token]
+
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        app_tok = await CatalogExpansionService._get_spotify_client_token(client)
+        if app_tok and app_tok not in tokens_to_try:
+            tokens_to_try.append(app_tok)
+
+        last_403_error: Optional[HTTPException] = None
+        best_sid: Optional[str] = None
+        best_score: float = -999.0
+
+        for tok in tokens_to_try:
+            token_blocked_403 = False
+            for q_str in queries:
+                try:
+                    resp = await client.get(
+                        "https://api.spotify.com/v1/search",
+                        headers={"Authorization": f"Bearer {tok}"},
+                        params={"q": q_str, "type": "track", "limit": 10},
+                    )
+                except Exception:
+                    continue
+
+                if resp.status_code == 403:
+                    last_403_error = _format_spotify_api_error(403, resp.text, "Spotify 曲目搜尋失敗")
+                    token_blocked_403 = True
+                    break
+
+                if resp.status_code != 200:
+                    continue
+
+                try:
+                    items = (resp.json().get("tracks") or {}).get("items") or []
+                except Exception:
+                    items = []
+
+                for it in items:
+                    sid = str(it.get("id") or "").strip()
+                    if not SPOTIFY_ID_RE.match(sid):
+                        continue
+                    c_artists = [
+                        str(a.get("name") or "").strip()
+                        for a in (it.get("artists") or [])
+                        if a.get("name")
+                    ]
+                    c_album = str((it.get("album") or {}).get("name") or "")
+                    c_dur = int((it.get("duration_ms") or 0) // 1000) or None
+
+                    # Exact ISRC match gets immediate high priority if artist/anti-cover check passes
+                    isrc_bonus = (
+                        35.0
+                        if track.isrc
+                        and str((it.get("external_ids") or {}).get("isrc") or "").upper()
+                        == track.isrc.strip().upper()
+                        else 0.0
+                    )
+                    sc = _score_platform_track_candidate(
+                        track=track,
+                        cand_title=str(it.get("name") or ""),
+                        cand_artists=c_artists,
+                        cand_album=c_album,
+                        cand_duration_sec=c_dur,
+                    )
+                    if sc is not None:
+                        total_sc = sc + isrc_bonus + float(it.get("popularity") or 0) * 0.1
+                        if total_sc > best_score:
+                            best_score = total_sc
+                            best_sid = sid
+
+                if best_sid is not None:
+                    return best_sid
+
+            if not token_blocked_403 and best_sid is not None:
+                return best_sid
+
+        if best_sid is None and last_403_error is not None:
+            raise last_403_error
+
+    return best_sid
+
+
 async def resolve_and_cache_spotify_track_id(
     db: AsyncSession,
     track: Track,
     access_token: str,
 ) -> Optional[str]:
     """
-    Ensure `track.spotify_id` is a valid 22-character Spotify Track ID, searching via the user's
-    Spotify OAuth token by ISRC or `track + artist` if missing, and caching in PostgreSQL!
+    Ensure `track.spotify_id` is a verified official 22-character Spotify Track ID,
+    preventing cover/homonym pollution and caching newly resolved IDs in PostgreSQL.
     """
     existing = _extract_valid_spotify_id(track)
     if existing:
@@ -156,71 +692,14 @@ async def resolve_and_cache_spotify_track_id(
             await db.commit()
         return existing
 
-    # Keyless cross-platform resolution via Odesli (Songlink) when track has Apple Music or YouTube ID
-    g_low = (track.genre or "").lower()
-    apple_country = str((track.platform_publishers or {}).get("itunes_country") or (
-        "tw" if "chinese" in g_low else "kr" if "k-pop" in g_low else "us" if "western" in g_low else "jp"
-    ))
-    source_lookup_url = (
-        f"https://music.apple.com/{apple_country}/song/{track.apple_music_id}"
-        if track.apple_music_id
-        else (
-            f"https://www.youtube.com/watch?v={track.youtube_video_id}"
-            if track.youtube_video_id
-            else None
-        )
-    )
-    if source_lookup_url:
-        try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
-                od_resp = await client.get(
-                    "https://api.song.link/v1-alpha.1/links",
-                    params={"url": source_lookup_url},
-                )
-                if od_resp.status_code == 200:
-                    sp_link = (
-                        ((od_resp.json().get("linksByPlatform") or {}).get("spotify") or {}).get("url")
-                        or ""
-                    )
-                    m_sp = SPOTIFY_URL_EXTRACT_RE.search(sp_link)
-                    if m_sp and SPOTIFY_ID_RE.match(m_sp.group(1)):
-                        sid = m_sp.group(1)
-                        track.spotify_id = sid
-                        links = dict(track.platform_links_cache or {})
-                        links["spotify"] = f"https://open.spotify.com/track/{sid}"
-                        track.platform_links_cache = links
-                        await db.commit()
-                        return sid
-        except Exception:
-            pass
-
-    if access_token.startswith("sandbox_"):
-        return track.spotify_id
-
-    artist_name = track.artist.name if track.artist else ""
-    q = f"isrc:{track.isrc}" if track.isrc else f"track:{track.title} artist:{artist_name}"
-
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.get(
-                "https://api.spotify.com/v1/search",
-                headers={"Authorization": f"Bearer {access_token}"},
-                params={"q": q, "type": "track", "limit": 1},
-            )
-            if resp.status_code == 200:
-                items = (resp.json().get("tracks") or {}).get("items") or []
-                if items and items[0].get("id"):
-                    sid = str(items[0]["id"]).strip()
-                    if SPOTIFY_ID_RE.match(sid):
-                        track.spotify_id = sid
-                        links = dict(track.platform_links_cache or {})
-                        links["spotify"] = f"https://open.spotify.com/track/{sid}"
-                        track.platform_links_cache = links
-                        await db.commit()
-                        return sid
-    except Exception:
-        pass
-    return None
+    sid = await _resolve_verified_spotify_id_async(track, access_token)
+    if sid:
+        track.spotify_id = sid
+        links = dict(track.platform_links_cache or {})
+        links["spotify"] = f"https://open.spotify.com/track/{sid}"
+        track.platform_links_cache = links
+        await db.commit()
+    return sid
 
 
 @router.post("/add")
@@ -390,6 +869,8 @@ async def _add_track_to_spotify_live(
                 headers=headers,
                 params={"limit": 50},
             )
+            if list_resp.status_code in (401, 403):
+                raise _format_spotify_api_error(list_resp.status_code, list_resp.text, "讀取 Spotify 播放清單失敗")
             if list_resp.status_code == 200:
                 for pl in list_resp.json().get("items") or []:
                     if (pl.get("name") or "").strip().lower() == playlist_name.strip().lower():
@@ -404,9 +885,8 @@ async def _add_track_to_spotify_live(
                 json={"name": playlist_name, "description": "Curated via CrowdSonic AI", "public": False},
             )
             if create_resp.status_code not in (200, 201):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"建立 Spotify 播放清單失敗：{create_resp.text}",
+                raise _format_spotify_api_error(
+                    create_resp.status_code, create_resp.text, "建立 Spotify 播放清單失敗"
                 )
             target_playlist_id = create_resp.json()["id"]
 
@@ -416,9 +896,8 @@ async def _add_track_to_spotify_live(
             json={"uris": [f"spotify:track:{spotify_track_id}"]},
         )
         if add_resp.status_code not in (200, 201):
-            raise HTTPException(
-                status_code=400,
-                detail=f"加入 Spotify 播放清單失敗：{add_resp.text}",
+            raise _format_spotify_api_error(
+                add_resp.status_code, add_resp.text, "加入 Spotify 播放清單失敗"
             )
 
         return {
@@ -535,6 +1014,11 @@ async def _load_authoritative_album_tracks(
     target_album = album_res.scalar_one_or_none() or seed_track.album
 
     album_title = target_album.title if target_album else "未知專輯"
+
+    # Guard against synthetic catch-all non-album buckets (e.g. 'Miku Singles', 'Vocaloid Works')
+    if SYNTHETIC_BUCKET_ALBUM_RE.search(album_title.strip()):
+        return target_album_id, album_title, [seed_track]
+
     matching_album_ids = {target_album_id, seed_track.album_id}
 
     if target_album and target_album.title:
@@ -552,6 +1036,7 @@ async def _load_authoritative_album_tracks(
         .options(selectinload(Track.artist), selectinload(Track.album))
         .where(
             Track.album_id.in_(list(matching_album_ids)),
+            Track.artist_id == seed_track.artist_id,
             or_(Track.is_official_release.is_(True), Track.id == seed_track.id),
         )
         .order_by(
@@ -561,12 +1046,34 @@ async def _load_authoritative_album_tracks(
         )
     )
     raw_tracks = list(tracks_res.scalars().all())
-    if all(t.id != seed_track.id for t in raw_tracks):
-        raw_tracks.insert(0, seed_track)
+
+    # Double-verify authenticity so no cover/instrumental/derivative track sneaks into an official album
+    filtered_tracks: List[Track] = []
+    for t in raw_tracks:
+        if t.id == seed_track.id:
+            filtered_tracks.append(t)
+            continue
+        if seed_track.is_official_release:
+            pubs = t.platform_publishers or {}
+            auth_chk = classify_track_authenticity(
+                title=t.title or "",
+                artist_name=t.artist.name if t.artist else "",
+                album_title=t.album.title if t.album else album_title,
+                version_tag=t.version_tag or "",
+                channel_name=t.channel_name or "",
+                copyright_text=str(pubs.get("copyright") or ""),
+                is_known_vocaloid_producer=bool(t.genre == "Vocaloid" or pubs.get("producer_credit")),
+            )
+            if not auth_chk["is_official_release"]:
+                continue
+        filtered_tracks.append(t)
+
+    if all(t.id != seed_track.id for t in filtered_tracks):
+        filtered_tracks.insert(0, seed_track)
 
     by_norm_title: Dict[str, Track] = {}
     ordered_keys: List[str] = []
-    for t in raw_tracks:
+    for t in filtered_tracks:
         norm_key = normalize_music_text(t.title) or str(t.id)
         if norm_key not in by_norm_title:
             by_norm_title[norm_key] = t
@@ -585,75 +1092,49 @@ async def _resolve_album_tracks_platform_ids(
     access_token: str,
 ) -> List[Tuple[Track, Optional[str]]]:
     """
-    Resolve valid Spotify Track IDs or YouTube Video IDs for every track in the album
-    using bounded concurrency without mutating the SQLAlchemy AsyncSession inside worker tasks.
+    Resolve verified official Spotify Track IDs or YouTube Music Video IDs for every track in the album
+    using bounded concurrency, anti-cover candidate scoring, and album-wide duplicate ID prevention.
     """
-    sem = asyncio.Semaphore(5)
+    sem = asyncio.Semaphore(4)
+
+    # Detect if pre-cached IDs in this album were polluted by identical fallback video IDs
+    cached_counts: Dict[str, int] = {}
+    for t in album_tracks:
+        cid = _extract_valid_spotify_id(t) if platform_norm == "spotify" else _extract_valid_youtube_id(t)
+        if cid:
+            cached_counts[cid] = cached_counts.get(cid, 0) + 1
 
     async def _resolve_single(t: Track) -> Tuple[Track, Optional[str], bool]:
         if platform_norm == "spotify":
             existing_sp = _extract_valid_spotify_id(t)
-            if existing_sp:
+            if existing_sp and cached_counts.get(existing_sp, 0) <= 1:
                 return t, existing_sp, (t.spotify_id != existing_sp)
             if access_token.startswith("sandbox_"):
                 return t, t.spotify_id, False
 
-            artist_name = t.artist.name if t.artist else ""
-            q = f"isrc:{t.isrc}" if t.isrc else f"track:{t.title} artist:{artist_name}"
             async with sem:
-                try:
-                    async with httpx.AsyncClient(timeout=8.0) as client:
-                        resp = await client.get(
-                            "https://api.spotify.com/v1/search",
-                            headers={"Authorization": f"Bearer {access_token}"},
-                            params={"q": q, "type": "track", "limit": 1},
-                        )
-                        if resp.status_code == 200:
-                            items = (resp.json().get("tracks") or {}).get("items") or []
-                            if items and items[0].get("id"):
-                                sid = str(items[0]["id"]).strip()
-                                if SPOTIFY_ID_RE.match(sid):
-                                    return t, sid, True
-                except Exception:
-                    pass
-            return t, None, False
+                sid = await _resolve_verified_spotify_id_async(t, access_token)
+                return t, sid, bool(sid and sid != t.spotify_id)
 
         existing_yt = _extract_valid_youtube_id(t)
-        if existing_yt:
+        if existing_yt and cached_counts.get(existing_yt, 0) <= 1:
             return t, existing_yt, (t.youtube_video_id != existing_yt)
 
-        artist_name = t.artist.name if t.artist else ""
-        query = f"{artist_name} {t.title} Official Audio".strip()
         async with sem:
-            vid = await asyncio.to_thread(_ytdlp_search_official_video_id, query)
-            if not vid and not access_token.startswith("sandbox_"):
-                try:
-                    async with httpx.AsyncClient(timeout=8.0) as client:
-                        resp = await client.get(
-                            "https://www.googleapis.com/youtube/v3/search",
-                            headers={"Authorization": f"Bearer {access_token}"},
-                            params={
-                                "part": "id",
-                                "q": query,
-                                "type": "video",
-                                "videoCategoryId": "10",
-                                "maxResults": 1,
-                            },
-                        )
-                        if resp.status_code == 200:
-                            items = resp.json().get("items") or []
-                            if items:
-                                cand = (items[0].get("id") or {}).get("videoId")
-                                if cand and YOUTUBE_VIDEO_ID_RE.match(cand):
-                                    vid = cand
-                except Exception:
-                    pass
-            return t, vid, bool(vid)
+            vid = await _resolve_verified_youtube_id_async(t, access_token)
+            return t, vid, bool(vid and vid != t.youtube_video_id)
 
     results = await asyncio.gather(*(_resolve_single(t) for t in album_tracks))
 
     resolved_pairs: List[Tuple[Track, Optional[str]]] = []
+    used_platform_ids: Set[str] = set()
     for t, resolved_id, changed in results:
+        if resolved_id and resolved_id in used_platform_ids:
+            # Never insert the exact same video/track ID twice for two different album tracks
+            resolved_pairs.append((t, None))
+            continue
+        if resolved_id:
+            used_platform_ids.add(resolved_id)
         if changed and resolved_id:
             links = dict(t.platform_links_cache or {})
             if platform_norm == "spotify":
@@ -854,6 +1335,8 @@ async def _add_album_to_spotify_live(
                 headers=headers,
                 params={"limit": 50},
             )
+            if list_resp.status_code in (401, 403):
+                raise _format_spotify_api_error(list_resp.status_code, list_resp.text, "讀取 Spotify 播放清單失敗")
             if list_resp.status_code == 200:
                 for pl in list_resp.json().get("items") or []:
                     if (pl.get("name") or "").strip().lower() == playlist_name.strip().lower():
@@ -867,9 +1350,8 @@ async def _add_album_to_spotify_live(
                 json={"name": playlist_name, "description": "Curated via CrowdSonic AI", "public": False},
             )
             if create_resp.status_code not in (200, 201):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"建立 Spotify 播放清單失敗：{create_resp.text}",
+                raise _format_spotify_api_error(
+                    create_resp.status_code, create_resp.text, "建立 Spotify 播放清單失敗"
                 )
             target_playlist_id = create_resp.json()["id"]
 

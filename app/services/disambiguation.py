@@ -172,6 +172,25 @@ PRODUCER_ALIAS_GROUPS: List[List[str]] = [
     ["東京真中", "tokyo manaka"],
 ]
 
+# General J-Pop / Anime / Band bilingual artist aliases (for search & cross-platform artist verification
+# without marking them as Vocaloid P主s)
+ARTIST_BILINGUAL_ALIAS_GROUPS: List[List[str]] = [
+    ["tuki.", "tuki"],
+    ["kessoku band", "結束バンド"],
+    ["星街すいせい", "hoshimachi suisei"],
+    ["藤井風", "fujii kaze"],
+    ["official髭男dism", "official hige dandism", "ヒゲダン"],
+    ["宇多田ヒカル", "hikaru utada"],
+    ["椎名林檎", "sheena ringo"],
+    ["大原ゆい子", "yuiko ohara"],
+    ["mrs. green apple", "ミセスグリーンアップル"],
+    ["king gnu", "キングヌー"],
+    ["vaundy", "バウンディ"],
+    ["ado", "アド"],
+    ["아일릿", "illit"],
+    ["검정치마", "the black skirts"],
+]
+
 # Cross-language Anime / Game / Collaboration theme synonym groups
 THEME_SYNONYM_GROUPS: List[List[str]] = [
     ["寶可夢", "神奇寶貝", "ポケモン", "ポケットモンスター", "ポケミク", "project voltage", "pokemon"],
@@ -189,7 +208,7 @@ THEME_SYNONYM_GROUPS: List[List[str]] = [
 ]
 
 SEARCH_EXPANSION_MAP: Dict[str, List[str]] = {}
-for _grp in PRODUCER_ALIAS_GROUPS + THEME_SYNONYM_GROUPS:
+for _grp in PRODUCER_ALIAS_GROUPS + ARTIST_BILINGUAL_ALIAS_GROUPS + THEME_SYNONYM_GROUPS:
     _norm_grp = [x.strip().lower() for x in _grp if x.strip()]
     for _term in _norm_grp:
         existing = SEARCH_EXPANSION_MAP.setdefault(_term, [])
@@ -347,8 +366,20 @@ KNOWN_DERIVATIVE_ARTIST_OR_LABEL_RE = re.compile(
     r"halcyon\s*music|vmak\s*music|richmond\s*tang|yash\s*garg|one\s*project|lmr\s*covers|"
     r"popdan|蛋黃|雙笙|双笙|fonzi\s*m|animenz|pan\s*piano|ru'?s\s*piano|slsmusic|"
     r"miura\s*jam|pellek|amalee|leeandlie|samuel\s*kim|kijugo|r3\s*music\s*box|lofi\s*geek|"
-    r"rifti\s*beats|オルゴール|music\s*box|karaoke|\bcovers?\b|tribute|歌い手|翻唱"
+    r"rifti\s*beats|peaceful\s*piano|relaxing\s*piano|piano\s*solo|pianorama|bgm\s*background\s*music|"
+    r"sleep\s*music|カラオケ歌っちゃ王|kobasolo|コバソロ|オルゴール|music\s*box|karaoke|\bcovers?\b|tribute|歌い手|翻唱"
     r")",
+    re.IGNORECASE,
+)
+
+EXACT_ANIME_IP_BOOTLEG_TITLE_RE = re.compile(
+    r"^(?:"
+    r"bocchi\s*the\s*rock!?|ぼっち・ざ・ろっく[！!]?|"
+    r"mushoku\s*tensei|jobless\s*reincarnation|無職転生|無職轉生|"
+    r"jujutsu\s*kaisen|呪術廻戦|demon\s*slayer|鬼滅の刃|"
+    r"chainsaw\s*man|チェンソーマン|oshi\s*no\s*ko|推しの子|"
+    r"attack\s*on\s*titan|進撃の巨人|frieren|葬送のフリーレン"
+    r")(?:\s*[\(\[（【]\s*(?:feat\.?|ft\.?)[^)\]）】]+[\)\]）】])?$",
     re.IGNORECASE,
 )
 
@@ -359,12 +390,16 @@ RECOGNIZED_RECORD_LABEL_RE = re.compile(
     r"avex|cutting\s*edge|rhythm\s*zone|king\s*record|evil\s*line|starchild|victor|jvckenwood|"
     r"flying\s*dog|flyingdog|kadokawa|media\s*factory|toy'?s\s*factory|vap\b|nbcuniversal|"
     r"bushiroad|columbia|nippon\s*columbia|teichiku|crown|for\s*life|amuse|a-sketch|hip\s*land|"
-    r"space\s*shower|b-zone|being|zetima|up-front|johnny|starto|ldh\b|avex|"
-    r"hybe|bighit|ador\b|source\s*music|pledis|koz\b|sm\s*entertainment|jyp\b|yg\s*entertainment|"
-    r"theblacklabel|kakao|stone\s*music|genie\s*music|dreamus|starship|cube\b|fantagio|rbw\b|kq\b|"
+    r"space\s*shower|b-zone|being|zetima|up-front|johnny|starto|ldh\b|bmsg\b|lastrum|uk\.project|"
+    r"p-vine|rambling|tokuma|yoshimoto|stardust|horipro|solid|trio|ultra-vybe|fujipacific|"
+    r"hybe|bighit|ador\b|source\s*music|pledis|koz\b|belift\s*lab|sm\s*entertainment|jyp\b|"
+    r"yg\s*entertainment|yg\s*plus|theblacklabel|kakao|stone\s*music|genie\s*music|dreamus|"
+    r"starship|cube\b|fantagio|rbw\b|kq\b|wakeone|edam|p\s*nation|aomg|brand\s*new\s*music|antenna|"
     r"滾石|rock\s*records|華研|him\s*international|相信音樂|b'?in\s*music|杰威爾|jvr\b|"
     r"福茂|linfair|豐華|forward\s*music|英皇|eeg\b|寰亞|media\s*asia|金牌大風|gold\s*typhoon|"
     r"寶麗金|polygram|新藝寶|cinepoly|華納|環球|索尼|新力|百代|種子音樂|亞神|何樂|"
+    r"月面着陸計画|株式会社|合同会社|有限会社|音楽出版|レコード|エンタテインメント|エンターテインメント|ミュージック|"
+    r"under\s*license\s*to|licensed\s*by|distributed\s*by|"
     r"crypton|karl|inc\.|co\.,?\s*ltd\.?|limited|records\b|entertainment\b|music\s*labels?\b|publishing\b|corp\.?"
     r")",
     re.IGNORECASE,
@@ -377,6 +412,51 @@ DIY_DISTRIBUTOR_OR_MEME_LABEL_RE = re.compile(
 )
 
 
+def channel_matches_artist(channel_name: str, artist_name: str) -> bool:
+    """
+    Check whether a YouTube / streaming channel name belongs to the canonical artist
+    (e.g. `tuki.(15)` or `tuki.(17)` or `tuki. - Topic` for `TUKI.`; `YOASOBI` / `Ayase / YOASOBI`
+    for `YOASOBI`; `結束バンド` for `kessoku band`), supporting remade/new official MVs on artist channels.
+    """
+    ch_raw = (channel_name or "").strip()
+    art_raw = (artist_name or "").strip()
+    if not ch_raw or not art_raw:
+        return False
+    if ch_raw.startswith("℗") or ch_raw.startswith("©"):
+        return False
+
+    # Strip common YouTube official channel suffixes like `(15)`, `- Topic`, `Official YouTube Channel`, `Ch.`
+    ch_clean = re.sub(r"[\(\[（【]\s*\d{1,3}\s*[\)\]）】]", "", ch_raw)
+    ch_clean = re.sub(
+        r"(?:\s*-\s*topic|\s*official\s*(?:youtube\s*)?(?:channel|music)?|\s*youtube\s*channel|\s*ch\.?|\s*vevo)$",
+        "",
+        ch_clean,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    def _compact(s: str) -> str:
+        return re.sub(r"[\W_]+", "", s.lower())
+
+    norm_ch = _compact(ch_clean)
+    if len(norm_ch) < 2:
+        return False
+
+    candidate_aliases = {art_raw.lower(), art_raw.rstrip(".").lower()}
+    for key in list(candidate_aliases):
+        for expanded in SEARCH_EXPANSION_MAP.get(key, []):
+            candidate_aliases.add(expanded)
+
+    for alias in candidate_aliases:
+        norm_al = _compact(alias)
+        if len(norm_al) < 2:
+            continue
+        if norm_ch == norm_al:
+            return True
+        if len(norm_al) >= 4 and (norm_al in norm_ch or norm_ch in norm_al):
+            return True
+    return False
+
+
 def classify_track_authenticity(
     *,
     title: str,
@@ -385,6 +465,7 @@ def classify_track_authenticity(
     version_tag: str = "",
     channel_name: str = "",
     copyright_text: str = "",
+    publisher_hint: str = "",
     is_known_vocaloid_producer: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -392,8 +473,9 @@ def classify_track_authenticity(
     Returns:
       - `is_official_release` (bool): False for covers, utaite/doujin singers, piano/orchestra/music-box
         arrangements, instrumentals, karaoke, meme parodies, and third-party `(From "...")` cover licenses.
-      - `is_verified_label` (bool): True ONLY when backed by a recognized record label / corporate `℗`
-        copyright, verified official channel, or established Vocaloid P主 (never for DIY self-published covers).
+      - `is_verified_label` (bool): True when backed by a recognized record label, a dedicated non-DIY
+        artist imprint (e.g. `℗ 月面着陸計画`), a verified official / artist-owned channel (including
+        official remade/acoustic MVs on `tuki.(15)` / `THE FIRST TAKE`), or an established Vocaloid P主.
       - `derivative_category` (Optional[str]): `"instrumental"` | `"cover_or_derivative"` | None
       - `suggested_version_tag` (str): Accurate Traditional Chinese / canonical version label.
     """
@@ -403,6 +485,9 @@ def classify_track_authenticity(
     ver_str = (version_tag or "").strip()
     ch_str = (channel_name or "").strip()
     copy_str = (copyright_text or "").strip()
+    pub_str = (publisher_hint or "").strip()
+    if not copy_str and (ch_str.startswith("℗") or ch_str.startswith("©")):
+        copy_str = ch_str
 
     # 1. Explicit Instrumental / Karaoke / Backing Track check
     if re.search(
@@ -423,7 +508,7 @@ def classify_track_authenticity(
     has_derivative_album = bool(
         re.search(
             r"(?:クラシカルアレンジ|plays\s+Vocaloid\s+Instrumental|オルゴール|Music\s*Box\s*Cover|"
-            r"歌ってみた|翻唱|二創|鋼琴編曲|[\(\[（【]\s*から\s*[\"“”'])",
+            r"歌ってみた|翻唱|二創|鋼琴編曲|animesong\s*cover|[\(\[（【]\s*から\s*[\"“”'])",
             alb_str,
             re.IGNORECASE,
         )
@@ -431,9 +516,10 @@ def classify_track_authenticity(
     has_derivative_artist_or_copy = bool(
         KNOWN_DERIVATIVE_ARTIST_OR_LABEL_RE.search(art_str)
         or KNOWN_DERIVATIVE_ARTIST_OR_LABEL_RE.search(copy_str)
+        or KNOWN_DERIVATIVE_ARTIST_OR_LABEL_RE.search(ch_str)
     )
 
-    # 3. Check `℗` Copyright self-published status vs recognized record labels
+    # 3. Check `℗` Copyright self-published status vs recognized record labels & dedicated artist imprints
     cleaned_copy_owner = re.sub(r"^[℗©(P)(C)\s0-9\-/.,]+", "", copy_str, flags=re.IGNORECASE).strip()
     norm_copy_owner = re.sub(r"[\W_]+", "", cleaned_copy_owner.lower())
     norm_artist = re.sub(r"[\W_]+", "", art_str.lower())
@@ -454,9 +540,17 @@ def classify_track_authenticity(
         and not is_diy_label
         and not has_derivative_artist_or_copy
     )
+    # Dedicated non-DIY record/project imprint distinct from the artist's raw personal handle
+    # (e.g. `℗ 2025 月面着陸計画` for `tuki.`, `℗ SOLID/TRIO`, `℗ BELIFT LAB`)
+    has_dedicated_imprint = bool(
+        norm_copy_owner
+        and len(norm_copy_owner) >= 2
+        and not is_self_copyrighted
+        and not is_diy_label
+        and not has_derivative_artist_or_copy
+    )
 
-    # 4. Third-party `(From "<Anime/Game>")` cover-licensing check:
-    # Official anime/movie soundtracks are NEVER self-copyrighted under a solo YouTuber's name (`℗ Richmond Tang`).
+    # 4. Third-party `(From "<Anime/Game>")` cover-licensing & pure Anime-IP-title bootleg check
     m_from = ANIME_GAME_COVER_LICENSE_FROM_RE.search(f"{t_str} {alb_str}")
     is_licensed_cover_from = False
     if m_from:
@@ -466,12 +560,17 @@ def classify_track_authenticity(
         elif ANIME_GAME_IP_KEYWORDS_RE.search(from_work) and not has_corporate_label:
             is_licensed_cover_from = True
 
+    is_anime_ip_title_bootleg = bool(
+        EXACT_ANIME_IP_BOOTLEG_TITLE_RE.match(t_str) and not has_corporate_label
+    )
+
     if (
         has_bootleg_in_title
         or has_derivative_title
         or has_derivative_album
         or has_derivative_artist_or_copy
         or is_licensed_cover_from
+        or is_anime_ip_title_bootleg
         or (is_diy_label and not is_known_vocaloid_producer)
     ):
         return {
@@ -481,18 +580,28 @@ def classify_track_authenticity(
             "suggested_version_tag": "二創 / 翻唱音源",
         }
 
-    # 5. Determine verified official channel / label status
-    ch_low = ch_str.lower()
+    # 5. Determine verified official channel / label / artist-owned MV channel status
+    ch_low = f"{ch_str} {pub_str}".lower()
+    is_artist_own_channel = channel_matches_artist(ch_str, art_str) or (
+        "the first take" in ch_low and bool(norm_artist)
+    )
     has_verified_channel_signal = (
         has_corporate_label
+        or has_dedicated_imprint
         or is_known_vocaloid_producer
+        or is_artist_own_channel
         or (
             not copy_str
             and not is_self_copyrighted
             and (" - topic" in ch_low or "official" in ch_low or "vevo" in ch_low)
         )
     )
-    if is_self_copyrighted and not is_known_vocaloid_producer and not has_corporate_label:
+    if (
+        is_self_copyrighted
+        and not is_known_vocaloid_producer
+        and not has_corporate_label
+        and not is_artist_own_channel
+    ):
         has_verified_channel_signal = False
 
     return {
@@ -593,22 +702,24 @@ class DisambiguationService:
         """
         loaded_artist = track.__dict__.get("artist")
         loaded_album = track.__dict__.get("album")
+        pubs = track.platform_publishers or {}
+        itunes_pub_name = str((pubs.get("itunes") or {}).get("publisher_name") or "")
+        spotify_pub_name = str((pubs.get("spotify") or {}).get("publisher_name") or "")
         auth_check = classify_track_authenticity(
             title=track.title or "",
             artist_name=loaded_artist.name if loaded_artist else "",
             album_title=loaded_album.title if loaded_album else "",
             version_tag=track.version_tag or "",
             channel_name=track.channel_name or "",
-            copyright_text=str((track.platform_publishers or {}).get("copyright") or ""),
+            copyright_text=str(pubs.get("copyright") or ""),
+            publisher_hint=f"{itunes_pub_name} {spotify_pub_name}".strip(),
             is_known_vocaloid_producer=bool(
-                track.genre == "Vocaloid"
-                or (track.platform_publishers or {}).get("producer_credit")
+                track.genre == "Vocaloid" or pubs.get("producer_credit")
             ),
         )
         effective_official = bool(track.is_official_release and auth_check["is_official_release"])
         effective_verified = bool(
-            effective_official
-            and (track.channel_verified and auth_check["is_verified_label"])
+            effective_official and auth_check["is_verified_label"]
         )
 
         heuristic = calculate_heuristic_trust_score(
@@ -644,8 +755,12 @@ class DisambiguationService:
 
         if not effective_official:
             badge = "Derivative / Cover Stream"
-        elif heuristic["raw_heuristic_score"] >= 140 and effective_verified:
+        elif effective_verified and (
+            heuristic["raw_heuristic_score"] >= 130 or heuristic["noise_penalty"] == 0
+        ):
             badge = "Canonical Studio Master"
+        elif heuristic["raw_heuristic_score"] >= 80 and heuristic["noise_penalty"] == 0:
+            badge = "Crowd Verified Variant"
         elif heuristic["raw_heuristic_score"] >= 95:
             badge = "Crowd Verified Variant"
         else:

@@ -8,6 +8,8 @@
 frontend/.env
 frontend/.env.*
 !frontend/.env.example
+.neon
+neon.ts
 
 # OAuth 憑證、Cookies 與私鑰檔案
 *.pem

@@ -53,6 +53,7 @@ from app.models.track import (
 from app.services.disambiguation import (
     PRODUCER_ALIAS_GROUPS,
     DisambiguationService,
+    channel_matches_artist,
     classify_track_authenticity,
     parse_hashtags_and_text,
 )
@@ -944,12 +945,24 @@ class CatalogExpansionService:
             if genre_override:
                 genre, subgenre = genre_override
 
-            is_variant = bool(VARIANT_NOISE_RE.search(raw_title))
-            is_topic_or_official = (
-                " - topic" in channel_title.lower()
-                or "official" in channel_title.lower()
-                or "vevo" in channel_title.lower()
-            ) and not is_variant
+            auth_res = classify_track_authenticity(
+                title=raw_title,
+                artist_name=artist_clean,
+                album_title=f"{artist_clean} Singles",
+                channel_name=channel_title,
+                is_known_vocaloid_producer=bool(prod_credit),
+            )
+            is_official = auth_res["is_official_release"]
+            is_topic_or_official = bool(
+                is_official
+                and (
+                    auth_res["is_verified_label"]
+                    or channel_matches_artist(channel_title, artist_clean)
+                    or " - topic" in channel_title.lower()
+                    or "official" in channel_title.lower()
+                    or "vevo" in channel_title.lower()
+                )
+            )
 
             results.append(
                 NormalizedCandidateTrack(
@@ -965,8 +978,14 @@ class CatalogExpansionService:
                     cover_url=f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
                     view_count=max(1000, views),
                     channel_name=channel_title,
-                    version_tag="Official MV / Topic" if is_topic_or_official else "YouTube Stream",
-                    is_official_release=not is_variant,
+                    version_tag=(
+                        "Official MV / Topic"
+                        if is_topic_or_official
+                        else auth_res["suggested_version_tag"]
+                        if not is_official
+                        else "Official MV / YouTube"
+                    ),
+                    is_official_release=is_official,
                     channel_verified=is_topic_or_official,
                     source_platform="youtube",
                     producer_credit=prod_credit,
