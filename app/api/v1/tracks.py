@@ -117,7 +117,7 @@ async def stream_15s_chorus_preview(
     )
     track = result.scalar_one_or_none()
     if not track:
-        raise HTTPException(status_code=404, detail="找不到此曲目資料")
+        raise HTTPException(status_code=404, detail="找不到該曲目")
 
     artist_name = track.artist.name if track.artist else ""
     audio_bytes, media_type, new_preview_url, new_apple_id = (

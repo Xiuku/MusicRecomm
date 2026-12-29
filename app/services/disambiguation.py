@@ -227,11 +227,6 @@ SHORT_ASCII_TOKEN_RE = re.compile(r"^[a-z0-9*+-]{1,4}$", re.IGNORECASE)
 
 
 def tokenize_and_expand_query(cleaned_query: str) -> List[List[str]]:
-    """
-    Split a free-text query (e.g. 'Kz與寶可夢合作曲', 'Ryo 超時空輝夜姬', '回憶 / 東京真中 feat. 初音未来')
-    into normalized token groups, where each token group is expanded with P主 aliases
-    and JP/ZH/EN collaboration synonyms.
-    """
     raw = (cleaned_query or "").strip()
     if not raw:
         return []
@@ -413,11 +408,6 @@ DIY_DISTRIBUTOR_OR_MEME_LABEL_RE = re.compile(
 
 
 def channel_matches_artist(channel_name: str, artist_name: str) -> bool:
-    """
-    Check whether a YouTube / streaming channel name belongs to the canonical artist
-    (e.g. `tuki.(15)` or `tuki.(17)` or `tuki. - Topic` for `TUKI.`; `YOASOBI` / `Ayase / YOASOBI`
-    for `YOASOBI`; `結束バンド` for `kessoku band`), supporting remade/new official MVs on artist channels.
-    """
     ch_raw = (channel_name or "").strip()
     art_raw = (artist_name or "").strip()
     if not ch_raw or not art_raw:
@@ -468,17 +458,6 @@ def classify_track_authenticity(
     publisher_hint: str = "",
     is_known_vocaloid_producer: bool = False,
 ) -> Dict[str, Any]:
-    """
-    Authoritative Official vs. Derivative / Cover / Utaite / Instrumental Classifier:
-    Returns:
-      - `is_official_release` (bool): False for covers, utaite/doujin singers, piano/orchestra/music-box
-        arrangements, instrumentals, karaoke, meme parodies, and third-party `(From "...")` cover licenses.
-      - `is_verified_label` (bool): True when backed by a recognized record label, a dedicated non-DIY
-        artist imprint (e.g. `℗ 月面着陸計画`), a verified official / artist-owned channel (including
-        official remade/acoustic MVs on `tuki.(15)` / `THE FIRST TAKE`), or an established Vocaloid P主.
-      - `derivative_category` (Optional[str]): `"instrumental"` | `"cover_or_derivative"` | None
-      - `suggested_version_tag` (str): Accurate Traditional Chinese / canonical version label.
-    """
     t_str = (title or "").strip()
     art_str = (artist_name or "").strip()
     alb_str = (album_title or "").strip()
@@ -619,12 +598,6 @@ def calculate_heuristic_trust_score(
     view_count: int = 0,
     query: str = "",
 ) -> Dict[str, Any]:
-    """
-    Core Specification Heuristic Trust Scoring:
-    - Bonus for verified official artist channel / Topic channel: +50
-    - Bonus for high view/stream counts: +20 * log10(views)
-    - Penalty if title contains noise patterns ['cover', 'remix', 'playlist', 'reaction', 'karaoke'] (and bootleg modifiers): -40
-    """
     score = 0.0
     channel_lower = (channel_name or "").lower()
     is_topic_or_verified = (
@@ -824,9 +797,6 @@ class DisambiguationService:
         artist_id: Optional[uuid.UUID] = None,
         include_producer_works: bool = False,
     ):
-        # Detect whether `#Vocaloid` (or Vocaloid P主 tag) is active with a P主 filter/search:
-        # Per user spec: inside `#Vocaloid`, searching/selecting a P主 automatically encompasses
-        # that P主's personal-name & collaboration J-Pop works (e.g. #Vocaloid -> Ryo -> 超時空輝夜姬).
         has_vocaloid_genre_tag = any(
             TAG_LOOKUP_MAP.get(rt.strip().lower()) == ("genre", "Vocaloid")
             for rt in tag_tokens

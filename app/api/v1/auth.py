@@ -105,7 +105,7 @@ async def login_user(
     if not user or not verify_password(payload.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect email or password",
+            detail="Email 或 密碼 錯誤",
         )
     if not user.is_active:
         raise HTTPException(
@@ -145,7 +145,7 @@ async def create_or_get_demo_session(
         await db.commit()
         await db.refresh(user)
     elif not user.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="體驗帳號目前停用中")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="測試帳號已停用")
 
     token = create_access_token(subject=str(user.id))
     set_auth_cookies(response=response, user_id=str(user.id), access_token=token, request=request)
@@ -170,18 +170,18 @@ async def switch_authenticated_account(
     target_user = res.scalar_one_or_none()
     if not target_user or not target_user.is_active:
         clear_active_auth_cookie(response)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="找不到有效帳號或帳號已停用")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="找不到有效帳號 或 帳號已停用")
 
     vault = read_account_vault_cookie(request)
     stored_jwt = vault.get(str(target_user.id))
     if not stored_jwt:
         clear_active_auth_cookie(response)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登入憑證已過期，請重新輸入密碼登入")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="請重新輸入密碼登入")
 
     claims = decode_access_token(stored_jwt)
     if claims.get("sub") != str(target_user.id):
         clear_active_auth_cookie(response)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登入憑證驗證失敗")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="驗證失敗，請重新嘗試登入")
 
     fresh_token = create_access_token(subject=str(target_user.id))
     set_auth_cookies(response=response, user_id=str(target_user.id), access_token=fresh_token, request=request)
@@ -293,7 +293,7 @@ async def connect_platform_oauth(
     """
     platform_norm = platform.lower()
     if platform_norm not in ("spotify", "google"):
-        raise HTTPException(status_code=400, detail="Platform must be 'spotify' or 'google'")
+        raise HTTPException(status_code=400, detail="請使用 'spotify' or 'google' 等平台")
     return OAuthService.get_authorization_url(user_id=current_user.id, platform=platform_norm)
 
 
@@ -312,14 +312,14 @@ async def platform_oauth_callback(
     """
     platform_norm = platform.lower()
     if platform_norm not in ("spotify", "google"):
-        raise HTTPException(status_code=400, detail="Unsupported OAuth platform")
+        raise HTTPException(status_code=400, detail="平台授權錯誤")
 
     target_origin = _get_frontend_origin()
 
     if error or not code or not state:
         clean_err_code = sanitize_user_text(error, max_length=64, default="缺少授權碼")
         err_msg = (
-            "Google 拒絕授權（access_denied）：若您的 Google Cloud OAuth 處於「測試階段（Testing）」，請確認已將此 Google 信箱加入 Google Cloud Console 的「Test users（測試使用者）」白名單，或於授權畫面勾選允許 YouTube 權限。"
+            "請重新確認Google Cloud OAuth授權設定"
             if error == "access_denied"
             else f"授權未完成或已取消（{clean_err_code}）。"
         )
@@ -470,7 +470,7 @@ async def platform_oauth_callback(
 </head>
 <body>
     <div class="card">
-        <div class="badge">✓ OAuth 2.0 授權綁定完成</div>
+        <div class="badge">授權綁定完成</div>
         <h2>已成功連結 {safe_platform_title}</h2>
         <p>綁定帳號：<strong>{escaped_display_html}</strong></p>
         <p style="font-size: 12px; color: #9CA3AF;">此授權視窗將自動關閉...</p>

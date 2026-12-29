@@ -71,9 +71,7 @@ def _format_spotify_api_error(status_code: int, body_text: str, action_label: st
         return HTTPException(
             status_code=400,
             detail=(
-                "Spotify 官方 API 限制（403）：自 2026 年起，Spotify 要求建立開發者應用程式的擁有者主帳號"
-                "（SPOTIFY_CLIENT_ID 持有者）必須具備有效的 Spotify Premium 訂閱，方能呼叫曲目搜尋與歌單寫入 API。"
-                "請確認開發者主帳號已啟用 Premium（訂閱狀態變更後約需數小時生效）。"
+                "SPotify API 限制"
             ),
         )
     if status_code == 403 and (
@@ -84,8 +82,7 @@ def _format_spotify_api_error(status_code: int, body_text: str, action_label: st
         return HTTPException(
             status_code=400,
             detail=(
-                "Spotify 開發測試模式限制（403）：請先於 Spotify Developer Dashboard 的 "
-                "「Users and Access」將您目前登入的 Spotify 信箱加入測試使用者白名單。"
+                "Spotify 開發測試模式限制"
             ),
         )
     if status_code == 401:
@@ -719,7 +716,7 @@ async def one_click_add_to_playlist(
         platform_norm = "google"
 
     if platform_norm not in ("spotify", "google"):
-        raise HTTPException(status_code=400, detail="平台參數必須為 'spotify' 或 'google'")
+        raise HTTPException(status_code=400, detail="目前可用平台必須為 'spotify' 或 'google'")
 
     safe_playlist_name = sanitize_user_text(
         payload.playlist_name, max_length=100, default="AI Recommendation"
@@ -737,7 +734,7 @@ async def one_click_add_to_playlist(
     )
     track = track_res.scalar_one_or_none()
     if not track:
-        raise HTTPException(status_code=404, detail="找不到指定的曲目")
+        raise HTTPException(status_code=404, detail="找不到該曲目")
 
     access_token = await get_valid_platform_token(
         user_id=current_user.id,
@@ -949,13 +946,13 @@ async def _add_track_to_youtube_live(
             if create_resp.status_code == 401:
                 raise HTTPException(
                     status_code=401,
-                    detail="YouTube Music 授權已失效或已被撤銷，請重新點擊連結授權。",
+                    detail="請重新登入Youtube Music",
                 )
             if create_resp.status_code not in (200, 201):
                 if "youtubeSignupRequired" in create_resp.text:
                     raise HTTPException(
                         status_code=400,
-                        detail="此 Google 帳號尚未建立 YouTube 頻道，請先登入 YouTube 建立個人頻道後再試。",
+                        detail="該 Google 帳號尚未建立 YouTube 頻道，請先登入 YouTube 建立個人頻道後再試。",
                     )
                 raise HTTPException(
                     status_code=400,
@@ -976,7 +973,7 @@ async def _add_track_to_youtube_live(
         if add_resp.status_code == 401:
             raise HTTPException(
                 status_code=401,
-                detail="YouTube Music 授權已失效或已被撤銷，請重新點擊連結授權。",
+                detail="請重新登入Youtube Music",
             )
         if add_resp.status_code not in (200, 201):
             raise HTTPException(
@@ -1167,7 +1164,7 @@ async def one_click_add_album_to_playlist(
         platform_norm = "google"
 
     if platform_norm not in ("spotify", "google"):
-        raise HTTPException(status_code=400, detail="平台參數必須為 'spotify' 或 'google'")
+        raise HTTPException(status_code=400, detail="可用平台必須為 'spotify' 或 'google'")
 
     safe_playlist_name = sanitize_user_text(
         payload.playlist_name, max_length=100, default="AI Recommendation"
@@ -1185,7 +1182,7 @@ async def one_click_add_album_to_playlist(
     )
     seed_track = track_res.scalar_one_or_none()
     if not seed_track:
-        raise HTTPException(status_code=404, detail="找不到指定的曲目")
+        raise HTTPException(status_code=404, detail="找不到該曲目")
 
     access_token = await get_valid_platform_token(
         user_id=current_user.id,
@@ -1207,7 +1204,7 @@ async def one_click_add_album_to_playlist(
         explicit_album_id=payload.album_id,
     )
     if not album_tracks:
-        raise HTTPException(status_code=404, detail="資料庫中找不到此專輯的曲目")
+        raise HTTPException(status_code=404, detail="找不到此專輯")
 
     resolved_pairs = await _resolve_album_tracks_platform_ids(
         album_tracks=album_tracks,
@@ -1261,7 +1258,7 @@ async def one_click_add_album_to_playlist(
             "total_album_tracks": len(album_tracks),
             "added_count": len(effective_pairs),
             "tracks": serialized_tracks,
-            "message": f"已由資料庫完整檢索專輯《{album_title}》共 {len(effective_pairs)} 首曲目，一鍵加入 {platform_label} 播放清單「{safe_playlist_name}」！",
+            "message": f"已完整檢索專輯《{album_title}》共 {len(effective_pairs)} 首曲目，一鍵加入 {platform_label} 播放清單「{safe_playlist_name}」！",
         }
 
     # Live OAuth API execution
@@ -1388,7 +1385,7 @@ async def _add_album_to_spotify_live(
                 )
 
         msg = (
-            f"已由資料庫完整檢索專輯《{album_title}》共 {len(track_pairs)} 首曲目，一鍵加入 Spotify 播放清單「{playlist_name}」！"
+            f"已完整檢索專輯《{album_title}》共 {len(track_pairs)} 首曲目，一鍵加入 Spotify 播放清單「{playlist_name}」！"
             if uris_to_add
             else f"專輯《{album_title}》共 {len(track_pairs)} 首曲目皆已存在於 Spotify 播放清單「{playlist_name}」中！"
         )
@@ -1449,7 +1446,7 @@ async def _add_album_to_youtube_live(
             if create_resp.status_code == 401:
                 raise HTTPException(
                     status_code=401,
-                    detail="YouTube Music 授權已失效或已被撤銷，請重新點擊連結授權。",
+                    detail="請重新登入YouTube Music",
                 )
             if create_resp.status_code not in (200, 201):
                 if "youtubeSignupRequired" in create_resp.text:
@@ -1497,7 +1494,7 @@ async def _add_album_to_youtube_live(
             if add_resp.status_code == 401:
                 raise HTTPException(
                     status_code=401,
-                    detail="YouTube Music 授權已失效或已被撤銷，請重新點擊連結授權。",
+                    detail="請重新登入YouTube Music",
                 )
             if add_resp.status_code not in (200, 201):
                 raise HTTPException(
@@ -1506,7 +1503,7 @@ async def _add_album_to_youtube_live(
                 )
 
         msg = (
-            f"已由資料庫完整檢索專輯《{album_title}》共 {len(track_pairs)} 首曲目，一鍵加入 YouTube Music 播放清單「{playlist_name}」！"
+            f"已完整檢索專輯《{album_title}》共 {len(track_pairs)} 首曲目，一鍵加入 YouTube Music 播放清單「{playlist_name}」！"
             if vids_to_add
             else f"專輯《{album_title}》共 {len(track_pairs)} 首曲目皆已存在於 YouTube Music 播放清單「{playlist_name}」中！"
         )

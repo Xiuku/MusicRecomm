@@ -140,7 +140,7 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
 
       if (!resp.ok || !isSafeAuthUrl) {
         popup?.close();
-        throw new Error(data.detail || "無法初始化 OAuth 授權流程");
+        throw new Error(data.detail || "無法初始化授權流程");
       }
 
       if (popup && !popup.closed) {
@@ -183,23 +183,21 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
   return (
     <div className="space-y-1.5">
       <div
-        className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition ${
-          connected
-            ? isSpotify
-              ? "border-emerald-500/40 bg-emerald-950/25"
-              : "border-rose-500/40 bg-rose-950/25"
-            : "border-white/10 bg-slate-900/70"
-        }`}
+        className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition ${connected
+          ? isSpotify
+            ? "border-emerald-500/40 bg-emerald-950/25"
+            : "border-rose-500/40 bg-rose-950/25"
+          : "border-white/10 bg-slate-900/70"
+          }`}
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <span
-            className={`shrink-0 h-2.5 w-2.5 rounded-full ${
-              connected
-                ? isSpotify
-                  ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
-                  : "bg-rose-500 shadow-[0_0_8px_#f43f5e]"
-                : "bg-slate-600"
-            }`}
+            className={`shrink-0 h-2.5 w-2.5 rounded-full ${connected
+              ? isSpotify
+                ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
+                : "bg-rose-500 shadow-[0_0_8px_#f43f5e]"
+              : "bg-slate-600"
+              }`}
           />
           <div className="min-w-0">
             <div className="text-xs font-semibold text-slate-100">{label}</div>
@@ -225,11 +223,10 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
             type="button"
             onClick={handleConnect}
             disabled={loading}
-            className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-950 transition shadow ${
-              isSpotify
-                ? "bg-emerald-400 hover:bg-emerald-300"
-                : "bg-rose-500 text-white hover:bg-rose-400"
-            }`}
+            className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-950 transition shadow ${isSpotify
+              ? "bg-emerald-400 hover:bg-emerald-300"
+              : "bg-rose-500 text-white hover:bg-rose-400"
+              }`}
           >
             {loading ? "授權連結中..." : `連結 ${isSpotify ? "Spotify" : "YouTube"}`}
           </button>

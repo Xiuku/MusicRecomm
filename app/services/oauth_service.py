@@ -26,17 +26,6 @@ YOUTUBE_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
 
 
 class OAuthService:
-    """
-    Implements Plan B: In-App Independent Platform OAuth Binding.
-    - Generates OAuth authorize URL with `state` parameter containing encrypted `user_id` (UUID).
-    - Spotify scopes: `playlist-modify-public playlist-modify-private user-read-email`
-    - Google scopes: `https://www.googleapis.com/auth/youtube`
-    - Exchanges code for access & refresh tokens and stores encrypted tokens in `UserPlatformAuth`.
-    - `get_valid_platform_token(user_id: UUID, platform: str) -> str`:
-      Checks `token_expires_at`. If expired or near expiration (< 5 mins), automatically issues
-      refresh request using `refresh_token` and updates DB before returning valid access token.
-    """
-
     @staticmethod
     def create_encrypted_oauth_state(user_id: uuid.UUID, platform: str) -> str:
         """Encrypt `user_id` (UUID) and `platform` into a Fernet state token."""
@@ -258,7 +247,7 @@ class OAuthService:
             platform_label = "Spotify" if platform == "spotify" else "YouTube Music"
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"{platform_label} 加密金鑰已更新或授權已失效，請重新點擊連結授權。",
+                detail=f"{platform_label} 授權已失效，請重新點擊連結授權。",
             )
         if not decrypted:
             raise HTTPException(status_code=401, detail=f"Invalid stored token for {platform}")
@@ -281,7 +270,7 @@ class OAuthService:
             platform_label = "Spotify" if auth_record.platform == "spotify" else "YouTube Music"
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"{platform_label} 缺少更新權杖（Refresh Token），請重新點擊連結授權。",
+                detail=f"{platform_label} 缺少更新權杖請重新點擊連結授權。",
             )
 
         if plain_refresh.startswith("sandbox_"):
@@ -328,7 +317,7 @@ class OAuthService:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail=(
-                        f"{platform_label} 授權已過期或已被撤銷（Google 測試模式授權每 7 天需重新驗證），"
+                        f"{platform_label} 授權已過期或被撤銷，"
                         "請重新點擊連結授權。"
                     ),
                 )

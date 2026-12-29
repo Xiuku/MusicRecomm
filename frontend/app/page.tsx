@@ -402,7 +402,7 @@ export default function CrowdSonicSingleScreenApp() {
       setShowAddAccountAuth(true);
       setIsAuthModalOpen(true);
       setAuthError(
-        `帳號${username ? `「${username}」` : ""}的登入憑證已過期，請重新輸入密碼登入後即可連結串流平台。`
+        `帳號${username ? `「${username}」` : ""}的登入已過期，請重新輸入密碼登入後即可連結串流平台。`
       );
     },
     []
@@ -1159,7 +1159,6 @@ export default function CrowdSonicSingleScreenApp() {
     });
   }, [currentView, isBrowseOpen, disambiguatedList.length]);
 
-  // 方案 A 核心：監聽瀏覽器「上一頁 / 下一頁」（含滑鼠側鍵）popstate 事件並以 0ms 記憶體快取還原畫面
   useEffect(() => {
     if (typeof window === "undefined") return;
 
@@ -1188,9 +1187,9 @@ export default function CrowdSonicSingleScreenApp() {
             : "popular";
         const matchedTag = uTagRaw
           ? styleTagsRef.current.find(
-              (t) =>
-                t.tag.replace(/^#/, "").toLowerCase() === uTagRaw.replace(/^#/, "").toLowerCase()
-            ) || null
+            (t) =>
+              t.tag.replace(/^#/, "").toLowerCase() === uTagRaw.replace(/^#/, "").toLowerCase()
+          ) || null
           : null;
         snap = {
           __crowdsonic: true,
@@ -1598,11 +1597,10 @@ export default function CrowdSonicSingleScreenApp() {
                             key={opt.key}
                             type="button"
                             onClick={() => handleSelectTrackSort(opt.key)}
-                            className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
-                              active
-                                ? "bg-emerald-400 text-slate-950 shadow"
-                                : "text-slate-300 hover:text-white hover:bg-white/10"
-                            }`}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${active
+                              ? "bg-emerald-400 text-slate-950 shadow"
+                              : "text-slate-300 hover:text-white hover:bg-white/10"
+                              }`}
                           >
                             {opt.label}
                           </button>
@@ -1672,11 +1670,10 @@ export default function CrowdSonicSingleScreenApp() {
                           handleResetToHome();
                         }
                       }}
-                      className={`rounded-full px-2.5 py-1 text-[11px] font-semibold border transition ${
-                        searchQuery.trim() === "" && !selectedBrowseArtistId
-                          ? "bg-emerald-400 text-slate-950 border-emerald-300 shadow"
-                          : "bg-white/5 hover:bg-white/15 text-slate-200 border-white/15"
-                      }`}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-semibold border transition ${searchQuery.trim() === "" && !selectedBrowseArtistId
+                        ? "bg-emerald-400 text-slate-950 border-emerald-300 shadow"
+                        : "bg-white/5 hover:bg-white/15 text-slate-200 border-white/15"
+                        }`}
                     >
                       專屬優先推薦
                     </button>
@@ -1689,11 +1686,10 @@ export default function CrowdSonicSingleScreenApp() {
                           type="button"
                           onClick={() => handleSelectRecommendedGenreOption(recOpt.tag)}
                           title={`${recOpt.reason} · ${recOpt.subtitle}`}
-                          className={`rounded-full px-2.5 py-1 text-[11px] font-semibold border transition ${
-                            isTagActive
-                              ? "bg-emerald-400 text-slate-950 border-emerald-300 shadow"
-                              : "bg-white/[0.06] hover:bg-emerald-500/20 hover:border-emerald-400/40 text-slate-200 hover:text-emerald-200 border-white/15"
-                          }`}
+                          className={`rounded-full px-2.5 py-1 text-[11px] font-semibold border transition ${isTagActive
+                            ? "bg-emerald-400 text-slate-950 border-emerald-300 shadow"
+                            : "bg-white/[0.06] hover:bg-emerald-500/20 hover:border-emerald-400/40 text-slate-200 hover:text-emerald-200 border-white/15"
+                            }`}
                         >
                           {recOpt.tag}
                         </button>
@@ -1715,7 +1711,7 @@ export default function CrowdSonicSingleScreenApp() {
                           挑選想聽的 #音樂風格標籤
                         </h2>
                         <p className="text-xs text-slate-400 mt-0.5">
-                          點選任一 #標籤玻璃框，即可探索該風格的代表歌手與最高瀏覽量專輯
+                          點選任一 #標籤 ，即可探索該風格的代表歌手與最高瀏覽量專輯
                         </p>
                       </div>
                       <button
@@ -1959,12 +1955,12 @@ export default function CrowdSonicSingleScreenApp() {
                 <div className="text-base font-bold text-white">
                   {isQuerySubmitting
                     ? `正在搜尋「${searchQuery.trim()}」...`
-                    : `找不到符合「${searchQuery.trim() || "此條件"}」的音樂`}
+                    : `找不到符合「${searchQuery.trim() || "條件"}」的音樂`}
                 </div>
                 <p className="text-xs text-slate-400 mt-2 leading-relaxed">
                   {isQuerySubmitting
                     ? "請稍候..."
-                    : "請確認關鍵字拼寫，或於搜尋框按下 Enter 重新查詢。"}
+                    : "請確認關鍵字拼寫，或按下 Enter 重新查詢。"}
                 </p>
               </div>
             ) : (
@@ -2030,9 +2026,9 @@ export default function CrowdSonicSingleScreenApp() {
                             {idx === 0 && searchQuery.trim() !== "" && trackSortBy === "popular"
                               ? "★ 首選正版音源"
                               : isPersonalizedHome &&
-                                  searchQuery.trim() === "" &&
-                                  trackSortBy === "popular" &&
-                                  item.is_recommended_for_user
+                                searchQuery.trim() === "" &&
+                                trackSortBy === "popular" &&
+                                item.is_recommended_for_user
                                 ? "★ 相似曲風推薦"
                                 : translateBadge(item.trust_metrics.trust_badge)}
                           </span>
