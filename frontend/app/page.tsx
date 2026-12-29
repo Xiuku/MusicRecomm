@@ -182,9 +182,12 @@ export default function CrowdSonicSingleScreenApp() {
     username: string;
   } | null>(null);
   const [knownAccounts, setKnownAccounts] = useState<StoredAccountSession[]>([]);
+  const deletedAccountEmailsRef = useRef<Set<string>>(new Set());
   const [isAccountSwitcherOpen, setIsAccountSwitcherOpen] = useState(false);
   const [showAddAccountAuth, setShowAddAccountAuth] = useState(false);
-  const [isConfirmingDeleteAccount, setIsConfirmingDeleteAccount] = useState(false);
+  const [isAccountDeleteMode, setIsAccountDeleteMode] = useState(false);
+  const [targetDeleteAccount, setTargetDeleteAccount] = useState<StoredAccountSession | null>(null);
+  const [deleteUsernameInput, setDeleteUsernameInput] = useState("");
   const [deleteAccountLoading, setDeleteAccountLoading] = useState(false);
   const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
 
@@ -366,14 +369,20 @@ export default function CrowdSonicSingleScreenApp() {
 
   // 儲存或更新已授權帳號清單（僅保存帳號顯示名稱與信箱，嚴禁將任何 JWT / Token 寫入 localStorage）
   const upsertKnownAccount = useCallback((account: StoredAccountSession) => {
+    const normalizedEmail = (account.email || "").trim().toLowerCase();
+    if (!normalizedEmail || deletedAccountEmailsRef.current.has(normalizedEmail)) {
+      return;
+    }
     const cleanAccount: StoredAccountSession = {
       id: account.id,
-      email: account.email,
+      email: account.email.trim(),
       username: account.username,
       sessionExpired: Boolean(account.sessionExpired),
     };
     setKnownAccounts((prev) => {
-      const filtered = prev.filter((a) => a.email !== cleanAccount.email);
+      const filtered = prev.filter(
+        (a) => a.email.trim().toLowerCase() !== normalizedEmail
+      );
       const next = [cleanAccount, ...filtered];
       try {
         localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
@@ -383,6 +392,38 @@ export default function CrowdSonicSingleScreenApp() {
       return next;
     });
   }, []);
+
+  const removeKnownAccountFromFrontend = useCallback(
+    (emailToRemove: string, idToRemove?: string) => {
+      const normalizedTarget = (emailToRemove || "").trim().toLowerCase();
+      if (normalizedTarget) {
+        deletedAccountEmailsRef.current.add(normalizedTarget);
+      }
+      setKnownAccounts((prev) => {
+        const next = prev.filter((acc) => {
+          const sameEmail =
+            normalizedTarget && acc.email.trim().toLowerCase() === normalizedTarget;
+          const sameId = Boolean(idToRemove && acc.id && acc.id === idToRemove);
+          return !sameEmail && !sameId;
+        });
+        try {
+          if (next.length === 0) {
+            localStorage.removeItem(ACCOUNTS_STORAGE_KEY);
+          } else {
+            localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
+          }
+        } catch {
+          // ignore storage errors
+        }
+        if (next.length === 0) {
+          setIsAccountDeleteMode(false);
+          setIsAccountSwitcherOpen(false);
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   const promptReloginForExpiredAccount = useCallback(
     (email?: string, username?: string) => {
@@ -437,74 +478,101 @@ export default function CrowdSonicSingleScreenApp() {
     setRecommendedGenres([]);
     setIsPersonalizedHome(false);
     setIsAccountSwitcherOpen(false);
-    setIsConfirmingDeleteAccount(false);
+    setIsAccountDeleteMode(false);
+    setTargetDeleteAccount(null);
+    setDeleteUsernameInput("");
     setDeleteAccountError(null);
     setShowAddAccountAuth(false);
     setAuthPromptNotice(null);
     setAuthError(null);
   }, []);
 
-  const handleDeleteCurrentAccount = useCallback(async () => {
-    if (!isAuthenticated || !currentUser || deleteAccountLoading) return;
+  const resetDeleteModeState = useCallback(() => {
+    setIsAccountDeleteMode(false);
+    setTargetDeleteAccount(null);
+    setDeleteUsernameInput("");
+    setDeleteAccountError(null);
+  }, []);
+
+  const handleDeleteTargetAccount = useCallback(async () => {
+    if (!targetDeleteAccount || deleteAccountLoading) return;
+    if (deleteUsernameInput !== targetDeleteAccount.username) {
+      setDeleteAccountError(`請輸入 ${targetDeleteAccount.username} 刪除帳號`);
+      return;
+    }
+
     setDeleteAccountLoading(true);
     setDeleteAccountError(null);
-    const targetEmail = currentUser.email;
-    const targetId = currentUser.id;
+    const targetEmail = targetDeleteAccount.email;
+    const targetEmailLower = targetEmail.trim().toLowerCase();
+    const targetId = targetDeleteAccount.id;
+    const targetName = targetDeleteAccount.username;
+    const isDeletingCurrentActive = Boolean(
+      isAuthenticated &&
+        currentUser &&
+        (currentUser.email.trim().toLowerCase() === targetEmailLower ||
+          (targetId && currentUser.id === targetId))
+    );
 
     try {
       const resp = await fetch(`${API_BASE_URL}/auth/account`, {
         method: "DELETE",
         credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: targetEmail,
+          confirm_username: deleteUsernameInput,
+        }),
       });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if (resp.status === 401 || resp.status === 403) {
-          setIsConfirmingDeleteAccount(false);
-          promptReloginForExpiredAccount(currentUser.email, currentUser.username);
-          return;
-        }
+
+      // 若為輸入驗證錯誤 (400) 或伺服器異常 (5xx)，保留表單並顯示錯誤；
+      // 若為 200 (資料庫與 Cookie 已永久刪除) 或 401/403/404 (過期憑證或本機舊殘留紀錄)，皆同步從前端「切換帳號」顯示清單徹底移除
+      if (!resp.ok && resp.status !== 401 && resp.status !== 403 && resp.status !== 404) {
         throw new Error(data.detail || "刪除帳號失敗，請稍後再試");
       }
 
-      setKnownAccounts((prev) => {
-        const next = prev.filter(
-          (acc) => acc.email !== targetEmail && (!targetId || acc.id !== targetId)
-        );
-        try {
-          localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // ignore storage errors
-        }
-        return next;
-      });
-
-      setIsAuthenticated(false);
-      setCurrentUser(null);
-      setPlatformStatus({
-        spotify: { connected: false, display_name: null, expired_message: null },
-        google: { connected: false, display_name: null, expired_message: null },
-      });
-      setViewHistory([]);
-      setLikedTracks([]);
-      setUserVotes({});
-      setRecommendedGenres([]);
-      setIsPersonalizedHome(false);
-      setIsAccountSwitcherOpen(false);
-      setIsConfirmingDeleteAccount(false);
+      removeKnownAccountFromFrontend(targetEmail, targetId);
+      setTargetDeleteAccount(null);
+      setDeleteUsernameInput("");
       setDeleteAccountError(null);
-      setShowAddAccountAuth(false);
-      setAuthError(null);
-      setAuthPromptNotice("帳號與相關紀錄已永久刪除，目前已切換回訪客模式。");
+
+      if (isDeletingCurrentActive || data.cleared_active_session) {
+        if (!resp.ok) {
+          fetch(`${API_BASE_URL}/auth/logout`, {
+            method: "POST",
+            credentials: "include",
+          }).catch(() => {});
+        }
+        setIsAuthenticated(false);
+        setCurrentUser(null);
+        setPlatformStatus({
+          spotify: { connected: false, display_name: null, expired_message: null },
+          google: { connected: false, display_name: null, expired_message: null },
+        });
+        setViewHistory([]);
+        setLikedTracks([]);
+        setUserVotes({});
+        setRecommendedGenres([]);
+        setIsPersonalizedHome(false);
+        setIsAccountSwitcherOpen(false);
+        setIsAccountDeleteMode(false);
+        setShowAddAccountAuth(false);
+        setAuthError(null);
+        setAuthPromptNotice(`帳號「${targetName}」已刪除，目前已切換回訪客模式。`);
+      }
     } catch (err: any) {
       setDeleteAccountError(err.message || "刪除帳號失敗，請稍後再試");
     } finally {
       setDeleteAccountLoading(false);
     }
   }, [
+    targetDeleteAccount,
+    deleteAccountLoading,
+    deleteUsernameInput,
     isAuthenticated,
     currentUser,
-    deleteAccountLoading,
-    promptReloginForExpiredAccount,
+    removeKnownAccountFromFrontend,
   ]);
 
   // 讀取本機曾登入過的正式帳號顯示清單（自動清除舊版殘留欄位），若無有效 HttpOnly Cookie 則預設進入「訪客模式」
@@ -636,8 +704,7 @@ export default function CrowdSonicSingleScreenApp() {
     setLikedTracks([]);
     setUserVotes({});
     setIsAccountSwitcherOpen(false);
-    setIsConfirmingDeleteAccount(false);
-    setDeleteAccountError(null);
+    resetDeleteModeState();
     setAuthError(null);
     setAuthPromptNotice(null);
 
@@ -1476,6 +1543,7 @@ export default function CrowdSonicSingleScreenApp() {
         username: data.user.username,
         sessionExpired: false,
       };
+      deletedAccountEmailsRef.current.delete((data.user.email || "").trim().toLowerCase());
       upsertKnownAccount(loggedInAccount);
 
       setIsAuthenticated(true);
@@ -1485,8 +1553,7 @@ export default function CrowdSonicSingleScreenApp() {
       setAuthPassword("");
       setAuthPromptNotice(null);
       setIsAccountSwitcherOpen(false);
-      setIsConfirmingDeleteAccount(false);
-      setDeleteAccountError(null);
+      resetDeleteModeState();
       setShowAddAccountAuth(false);
     } catch (err: any) {
       setAuthError(err.message || "登入失敗");
@@ -2355,8 +2422,7 @@ export default function CrowdSonicSingleScreenApp() {
                 onClick={() => {
                   setIsAuthModalOpen(false);
                   setIsAccountSwitcherOpen(false);
-                  setIsConfirmingDeleteAccount(false);
-                  setDeleteAccountError(null);
+                  resetDeleteModeState();
                   setAuthPromptNotice(null);
                 }}
                 className="h-8 w-8 rounded-full bg-white/10 hover:bg-white/20 text-slate-300 flex items-center justify-center text-sm"
@@ -2389,8 +2455,7 @@ export default function CrowdSonicSingleScreenApp() {
                   <button
                     type="button"
                     onClick={() => {
-                      setIsConfirmingDeleteAccount(false);
-                      setDeleteAccountError(null);
+                      resetDeleteModeState();
                       setIsAccountSwitcherOpen((prev) => !prev);
                     }}
                     className="shrink-0 rounded-xl bg-white/10 hover:bg-white/15 px-3 py-1.5 text-xs font-medium text-slate-200 transition"
@@ -2404,41 +2469,123 @@ export default function CrowdSonicSingleScreenApp() {
                 <div className="mt-3 pt-3 border-t border-white/10 space-y-1.5">
                   {knownAccounts.map((acc) => {
                     const isCurrent = isAuthenticated && currentUser?.email === acc.email;
+                    const isSelectedForDelete =
+                      isAccountDeleteMode && targetDeleteAccount?.email === acc.email;
                     return (
                       <button
                         key={acc.email}
                         type="button"
-                        onClick={() => handleSwitchToAccount(acc)}
-                        className={`w-full flex items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${isCurrent
-                            ? "bg-emerald-500/20 border border-emerald-400/40 text-white"
-                            : "bg-white/5 hover:bg-white/10 border border-transparent text-slate-300"
-                          }`}
+                        onClick={() => {
+                          if (isAccountDeleteMode) {
+                            setTargetDeleteAccount(acc);
+                            setDeleteUsernameInput("");
+                            setDeleteAccountError(null);
+                          } else {
+                            handleSwitchToAccount(acc);
+                          }
+                        }}
+                        className={`w-full flex items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
+                          isAccountDeleteMode
+                            ? isSelectedForDelete
+                              ? "bg-rose-500/20 border border-rose-400/50 text-white"
+                              : "bg-white/5 hover:bg-rose-500/10 border border-rose-500/25 text-slate-200"
+                            : isCurrent
+                              ? "bg-emerald-500/20 border border-emerald-400/40 text-white"
+                              : "bg-white/5 hover:bg-white/10 border border-transparent text-slate-300"
+                        }`}
                       >
                         <div className="min-w-0 pr-2">
                           <div className="font-semibold truncate">{acc.username}</div>
                           <div className="text-[11px] text-slate-400 truncate">{acc.email}</div>
                         </div>
-                        <span
-                          className={`shrink-0 text-[11px] font-semibold ${acc.sessionExpired ? "text-amber-300" : "text-emerald-300"
+                        {isAccountDeleteMode ? (
+                          <span
+                            title={`刪除帳號 ${acc.username}`}
+                            className="shrink-0 flex h-6 w-6 items-center justify-center rounded-full border border-rose-400/50 bg-rose-500/20 text-sm font-bold leading-none text-rose-300"
+                          >
+                            -
+                          </span>
+                        ) : (
+                          <span
+                            className={`shrink-0 text-[11px] font-semibold ${
+                              acc.sessionExpired ? "text-amber-300" : "text-emerald-300"
                             }`}
-                        >
-                          {acc.sessionExpired
-                            ? "需重新登入"
-                            : isCurrent
-                              ? "使用中"
-                              : "切換"}
-                        </span>
+                          >
+                            {acc.sessionExpired
+                              ? "需重新登入"
+                              : isCurrent
+                                ? "使用中"
+                                : "切換"}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
+
+                  {isAccountDeleteMode && targetDeleteAccount && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleDeleteTargetAccount();
+                      }}
+                      className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-3 space-y-2"
+                    >
+                      <div className="text-xs font-medium text-rose-200 leading-relaxed">
+                        請輸入{" "}
+                        <span className="font-bold text-white select-all">
+                          {targetDeleteAccount.username}
+                        </span>{" "}
+                        刪除帳號
+                      </div>
+                      <input
+                        type="text"
+                        value={deleteUsernameInput}
+                        onChange={(e) => {
+                          setDeleteUsernameInput(e.target.value);
+                          if (deleteAccountError) setDeleteAccountError(null);
+                        }}
+                        placeholder={targetDeleteAccount.username}
+                        autoComplete="off"
+                        className="w-full rounded-lg border border-rose-400/35 bg-slate-950/80 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-rose-400 focus:outline-none"
+                      />
+                      {deleteAccountError && (
+                        <div className="rounded-lg border border-rose-400/40 bg-rose-950/70 px-2.5 py-1.5 text-[11px] text-rose-200">
+                          {deleteAccountError}
+                        </div>
+                      )}
+                      <div className="flex gap-2">
+                        <button
+                          type="submit"
+                          disabled={
+                            deleteAccountLoading ||
+                            deleteUsernameInput !== targetDeleteAccount.username
+                          }
+                          className="flex-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed px-3 py-1.5 text-xs font-bold text-white transition"
+                        >
+                          {deleteAccountLoading ? "刪除中..." : "確認刪除"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deleteAccountLoading}
+                          onClick={() => {
+                            setTargetDeleteAccount(null);
+                            setDeleteUsernameInput("");
+                            setDeleteAccountError(null);
+                          }}
+                          className="flex-1 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-slate-200 transition"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </form>
+                  )}
 
                   <button
                     type="button"
                     onClick={() => {
                       setShowAddAccountAuth(true);
                       setIsAccountSwitcherOpen(false);
-                      setIsConfirmingDeleteAccount(false);
-                      setDeleteAccountError(null);
+                      resetDeleteModeState();
                       setAuthError(null);
                     }}
                     className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-dashed border-white/20 bg-white/5 hover:bg-white/10 px-3 py-2 text-xs font-semibold text-emerald-300 transition"
@@ -2446,51 +2593,27 @@ export default function CrowdSonicSingleScreenApp() {
                     <span>+ 新增帳號</span>
                   </button>
 
-                  {isAuthenticated && currentUser && (
-                    !isConfirmingDeleteAccount ? (
-                      <button
-                        type="button"
-                        onClick={() => {
+                  {knownAccounts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isAccountDeleteMode) {
+                          resetDeleteModeState();
+                        } else {
+                          setIsAccountDeleteMode(true);
+                          setTargetDeleteAccount(null);
+                          setDeleteUsernameInput("");
                           setDeleteAccountError(null);
-                          setIsConfirmingDeleteAccount(true);
-                        }}
-                        className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-3 py-2 text-xs font-semibold text-rose-300 transition"
-                      >
-                        <span>刪除帳號</span>
-                      </button>
-                    ) : (
-                      <div className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-3 space-y-2">
-                        <div className="text-[11px] text-rose-200 leading-relaxed">
-                          確定要永久刪除帳號「{currentUser.username}」（{currentUser.email}）與所有收藏及平台綁定紀錄嗎？此操作無法復原。
-                        </div>
-                        {deleteAccountError && (
-                          <div className="rounded-lg border border-rose-400/40 bg-rose-950/70 px-2.5 py-1.5 text-[11px] text-rose-200">
-                            {deleteAccountError}
-                          </div>
-                        )}
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            disabled={deleteAccountLoading}
-                            onClick={handleDeleteCurrentAccount}
-                            className="flex-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 px-3 py-1.5 text-xs font-bold text-white transition"
-                          >
-                            {deleteAccountLoading ? "刪除中..." : "確認刪除"}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={deleteAccountLoading}
-                            onClick={() => {
-                              setIsConfirmingDeleteAccount(false);
-                              setDeleteAccountError(null);
-                            }}
-                            className="flex-1 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-slate-200 transition"
-                          >
-                            取消
-                          </button>
-                        </div>
-                      </div>
-                    )
+                        }
+                      }}
+                      className={`w-full flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                        isAccountDeleteMode
+                          ? "border-rose-400/50 bg-rose-500/20 text-rose-200 hover:bg-rose-500/25"
+                          : "border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300"
+                      }`}
+                    >
+                      <span>{isAccountDeleteMode ? "取消刪除模式" : "刪除帳號"}</span>
+                    </button>
                   )}
 
                   {isAuthenticated && (

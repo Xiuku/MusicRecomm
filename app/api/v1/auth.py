@@ -2,22 +2,25 @@ import html
 import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.security import (
+    AUTH_COOKIE_NAME,
     clear_active_auth_cookie,
     create_access_token,
     decode_access_token,
     get_current_user,
     hash_password,
+    oauth2_scheme,
+    parse_uuid,
     read_account_vault_cookie,
     remove_account_from_vault_cookie,
     safe_json_for_html_script,
@@ -55,6 +58,11 @@ class LoginRequest(BaseModel):
 
 class SwitchAccountRequest(BaseModel):
     email: EmailStr
+
+
+class DeleteAccountRequest(BaseModel):
+    email: Optional[EmailStr] = None
+    confirm_username: Optional[str] = Field(default=None, max_length=120)
 
 
 class TokenResponse(BaseModel):
@@ -174,16 +182,78 @@ async def logout_current_session(response: Response) -> Dict[str, str]:
 async def delete_current_user_account(
     request: Request,
     response: Response,
-    current_user: User = Depends(get_current_user),
+    payload: Optional[DeleteAccountRequest] = Body(default=None),
+    bearer_token: Optional[str] = Depends(oauth2_scheme),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     """
-    Permanently delete the authenticated user account along with all bound OAuth tokens
-    (`user_platform_auths`), personal history/votes (`user_history`), roll back any active
-    crowd votes contributed by this account, and clear active + vault HttpOnly cookies.
+    Permanently delete a user account owned by this browser session (verified via either
+    the active `crowdsonic_access_token` cookie/Bearer JWT or this browser's encrypted
+    `crowdsonic_account_vault` HttpOnly cookie), verify `confirm_username` when supplied,
+    roll back active crowd votes, delete `user_history` / `user_platform_auths` / `user`,
+    and clean up HttpOnly cookies.
     """
-    uid = current_user.id
-    deleted_email = current_user.email
+    active_raw_token = request.cookies.get(AUTH_COOKIE_NAME) or bearer_token
+    active_sub: Optional[str] = None
+    authorized_user_ids: Set[str] = set()
+
+    if active_raw_token:
+        try:
+            claims = decode_access_token(active_raw_token)
+            sub_val = claims.get("sub")
+            if sub_val:
+                active_sub = str(sub_val)
+                authorized_user_ids.add(active_sub)
+        except HTTPException:
+            active_sub = None
+
+    vault = read_account_vault_cookie(request)
+    for vault_uid, vault_jwt in vault.items():
+        try:
+            v_claims = decode_access_token(vault_jwt)
+            if v_claims.get("sub") == str(vault_uid):
+                authorized_user_ids.add(str(vault_uid))
+        except HTTPException:
+            continue
+
+    if not authorized_user_ids:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="此帳號的登入憑證已過期，請先重新登入後再刪除帳號",
+        )
+
+    target_user: Optional[User] = None
+    if payload and payload.email:
+        normalized_email = payload.email.strip().lower()
+        res = await db.execute(select(User).where(func.lower(User.email) == normalized_email))
+        candidate = res.scalar_one_or_none()
+        if not candidate or str(candidate.id) not in authorized_user_ids:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="此帳號的登入憑證已過期，請先重新登入後再刪除帳號",
+            )
+        target_user = candidate
+    else:
+        if not active_sub:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="此帳號的登入憑證已過期，請先重新登入後再刪除帳號",
+            )
+        res = await db.execute(select(User).where(User.id == parse_uuid(active_sub)))
+        target_user = res.scalar_one_or_none()
+        if not target_user:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到此帳號")
+
+    if payload and payload.confirm_username is not None:
+        if payload.confirm_username != target_user.username:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"輸入名稱不符，請輸入「{target_user.username}」以確認刪除帳號",
+            )
+
+    uid = target_user.id
+    deleted_email = target_user.email
+    is_deleting_active = active_sub == str(uid)
 
     vote_rows_res = await db.execute(
         select(UserHistory.track_id, UserHistory.note)
@@ -222,12 +292,18 @@ async def delete_current_user_account(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到此帳號")
 
     await db.commit()
-    remove_account_from_vault_cookie(response=response, request=request, user_id=str(uid))
+    remove_account_from_vault_cookie(
+        response=response,
+        request=request,
+        user_id=str(uid),
+        clear_active=is_deleting_active,
+    )
 
     return {
         "status": "deleted",
         "deleted_user_id": str(uid),
         "email": deleted_email,
+        "cleared_active_session": is_deleting_active,
         "message": "帳號及相關資料已永久刪除。",
     }
 

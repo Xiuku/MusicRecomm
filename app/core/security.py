@@ -218,12 +218,14 @@ def remove_account_from_vault_cookie(
     response: Response,
     request: Optional[Request],
     user_id: str,
+    clear_active: bool = True,
 ) -> None:
     """
-    Clear the active HttpOnly session cookie and remove a deleted `user_id` entry
-    from the Fernet-encrypted `crowdsonic_account_vault` HttpOnly cookie.
+    Remove a deleted `user_id` entry from the Fernet-encrypted `crowdsonic_account_vault`
+    HttpOnly cookie, and clear the active session cookie when `clear_active` is True.
     """
-    clear_active_auth_cookie(response)
+    if clear_active:
+        clear_active_auth_cookie(response)
     samesite_mode, secure_flag = get_cookie_samesite_and_secure()
     vault = read_account_vault_cookie(request)
     vault.pop(str(user_id), None)
