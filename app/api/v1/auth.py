@@ -19,6 +19,7 @@ from app.core.security import (
     get_current_user,
     hash_password,
     read_account_vault_cookie,
+    remove_account_from_vault_cookie,
     safe_json_for_html_script,
     sanitize_user_text,
     set_auth_cookies,
@@ -28,6 +29,7 @@ from app.models.base import get_db
 from app.models.history import UserHistory
 from app.models.track import Track
 from app.models.user import User, UserPlatformAuth
+from app.services.disambiguation import DisambiguationService
 from app.services.oauth_service import OAuthService
 
 router = APIRouter(prefix="/auth", tags=["Authentication & In-App Platform OAuth"])
@@ -71,7 +73,7 @@ async def register_user(
     """Register a new user account (UUID PK), sanitize display fields, and set an HttpOnly session cookie."""
     existing = await db.execute(select(User).where(User.email == payload.email))
     if existing.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="Email already registered")
+        raise HTTPException(status_code=400, detail="帳號已註冊")
 
     clean_username = sanitize_user_text(payload.username, max_length=80, default="Music Lover")
     user = User(
@@ -112,40 +114,6 @@ async def login_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="此帳號已被停用",
         )
-
-    token = create_access_token(subject=str(user.id))
-    set_auth_cookies(response=response, user_id=str(user.id), access_token=token, request=request)
-    return TokenResponse(
-        access_token=token,
-        user={"id": str(user.id), "email": user.email, "username": user.username},
-    )
-
-
-@router.post("/demo-session", response_model=TokenResponse)
-async def create_or_get_demo_session(
-    request: Request,
-    response: Response,
-    db: AsyncSession = Depends(get_db),
-):
-    """
-    Zero-friction demo login backed by an HttpOnly session cookie so users can test
-    In-App Spotify & Google OAuth Binding and One-Click Add to Playlist without storing tokens in localStorage.
-    """
-    demo_email = "demo@crowdsonic.ai"
-    result = await db.execute(select(User).where(User.email == demo_email))
-    user = result.scalar_one_or_none()
-    if not user:
-        user = User(
-            email=demo_email,
-            username="Alex Rivera (Demo Curator)",
-            hashed_password=hash_password("crowdsonic-demo-pass"),
-            is_active=True,
-        )
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
-    elif not user.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="測試帳號已停用")
 
     token = create_access_token(subject=str(user.id))
     set_auth_cookies(response=response, user_id=str(user.id), access_token=token, request=request)
@@ -200,6 +168,68 @@ async def logout_current_session(response: Response) -> Dict[str, str]:
     """Clear active HttpOnly session cookie."""
     clear_active_auth_cookie(response)
     return {"status": "logged_out"}
+
+
+@router.delete("/account")
+async def delete_current_user_account(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    Permanently delete the authenticated user account along with all bound OAuth tokens
+    (`user_platform_auths`), personal history/votes (`user_history`), roll back any active
+    crowd votes contributed by this account, and clear active + vault HttpOnly cookies.
+    """
+    uid = current_user.id
+    deleted_email = current_user.email
+
+    vote_rows_res = await db.execute(
+        select(UserHistory.track_id, UserHistory.note)
+        .where(
+            UserHistory.user_id == uid,
+            UserHistory.track_id.is_not(None),
+            UserHistory.note.in_(["vote:upvote", "vote:downvote"]),
+        )
+        .order_by(UserHistory.timestamp.desc())
+    )
+    latest_votes_by_track: Dict[uuid.UUID, str] = {}
+    for track_id, note in vote_rows_res.all():
+        if track_id and note and track_id not in latest_votes_by_track:
+            latest_votes_by_track[track_id] = note.replace("vote:", "")
+
+    if latest_votes_by_track:
+        tracks_res = await db.execute(
+            select(Track)
+            .options(selectinload(Track.artist), selectinload(Track.album))
+            .where(Track.id.in_(list(latest_votes_by_track.keys())))
+        )
+        for track in tracks_res.scalars().all():
+            vote_kind = latest_votes_by_track.get(track.id)
+            if vote_kind == "upvote":
+                track.crowd_upvotes = max(0, track.crowd_upvotes - 1)
+                track.view_count = max(1, track.view_count - 25_000)
+            elif vote_kind == "downvote":
+                track.crowd_downvotes = max(0, track.crowd_downvotes - 1)
+            metrics = DisambiguationService.compute_disambiguation_metrics(track)
+            track.crowd_trust_score = metrics["crowd_trust_score"]
+
+    await db.execute(delete(UserHistory).where(UserHistory.user_id == uid))
+    await db.execute(delete(UserPlatformAuth).where(UserPlatformAuth.user_id == uid))
+    del_user_res = await db.execute(delete(User).where(User.id == uid))
+    if (del_user_res.rowcount or 0) == 0:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到此帳號")
+
+    await db.commit()
+    remove_account_from_vault_cookie(response=response, request=request, user_id=str(uid))
+
+    return {
+        "status": "deleted",
+        "deleted_user_id": str(uid),
+        "email": deleted_email,
+        "message": "帳號及相關資料已永久刪除。",
+    }
 
 
 @router.get("/me")

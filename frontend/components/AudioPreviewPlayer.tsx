@@ -89,7 +89,7 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
       setIsPlaying(true);
     } catch (err) {
       console.error("播放 15 秒副歌串流失敗:", err);
-      setPreviewErrorModal("無法播放此曲目的試聽音源（音源未授權或格式不支援），請使用下方串流平台收聽。");
+      setPreviewErrorModal("無法播放此曲目的試聽音源，請使用下方串流平台收聽。");
       setIsPlaying(false);
     } finally {
       setLoadingAudio(false);
@@ -190,12 +190,6 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
               <span className="text-xs font-semibold tracking-wide text-emerald-300">
                 副歌試聽
               </span>
-              <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-slate-200">
-                {Math.round(bpm)} BPM
-              </span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-slate-400">
-                音量 30%
-              </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
               副歌段落 {formatMMSS(chorusStartSec)} – {formatMMSS(chorusStartSec + previewDurationSec)}
@@ -209,7 +203,7 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
           </span>
           {completedOnce && (
             <div className="text-[10px] text-emerald-400 font-medium mt-0.5">
-              ✓ 已完播精華段落
+              試聽結束
             </div>
           )}
         </div>

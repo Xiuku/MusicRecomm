@@ -51,6 +51,7 @@ export interface LinkfireCardProps {
   onCrowdVote?: (trackId: string, voteType: "upvote" | "downvote") => void;
   onVoteSubmitted?: () => void;
   onRequestConnectPlatform?: (platform: "spotify" | "google") => void;
+  onRequireAuth?: (reasonMessage: string) => void;
 }
 
 const translateBadge = (badge?: string) => {
@@ -71,8 +72,10 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
   onCrowdVote,
   onVoteSubmitted,
   onRequestConnectPlatform,
+  onRequireAuth,
 }) => {
   const [playlistToast, setPlaylistToast] = useState<string | null>(null);
+  const [requiresLoginNotice, setRequiresLoginNotice] = useState<boolean>(false);
   const [addingPlatform, setAddingPlatform] = useState<string | null>(null);
   const [addingAlbumPlatform, setAddingAlbumPlatform] = useState<string | null>(null);
 
@@ -83,10 +86,13 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
 
   const handleOneClickAdd = async (platformKey: "spotify" | "google") => {
     if (!isAuthenticated) {
-      onRequestConnectPlatform?.(platformKey);
-      setPlaylistToast("請先登入並綁定平台帳號。");
+      const msg = "請先登入或註冊帳號。";
+      setRequiresLoginNotice(true);
+      setPlaylistToast(msg);
+      onRequireAuth?.(msg);
       return;
     }
+    setRequiresLoginNotice(false);
 
     const isBound =
       platformKey === "spotify" ? connectedPlatforms.spotify : connectedPlatforms.google;
@@ -133,10 +139,13 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
 
   const handleOneClickAddAlbum = async (platformKey: "spotify" | "google") => {
     if (!isAuthenticated) {
-      onRequestConnectPlatform?.(platformKey);
-      setPlaylistToast("請先登入並綁定平台帳號。");
+      const msg = "請先登入或註冊帳號。";
+      setRequiresLoginNotice(true);
+      setPlaylistToast(msg);
+      onRequireAuth?.(msg);
       return;
     }
+    setRequiresLoginNotice(false);
 
     const isBound =
       platformKey === "spotify" ? connectedPlatforms.spotify : connectedPlatforms.google;
@@ -144,7 +153,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
     if (!isBound) {
       onRequestConnectPlatform?.(platformKey);
       setPlaylistToast(
-        `請在彈出的帳號視窗中連結 ${
+        `請先連結 ${
           platformKey === "spotify" ? "Spotify" : "YouTube Music"
         }，即可一鍵收藏整張專輯至歌單。`
       );
@@ -183,6 +192,7 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
   };
 
   const handlePreviewComplete = async (completedTrackId: string) => {
+    if (!isAuthenticated) return;
     try {
       await fetch(`${apiBaseUrl}/search/vote`, {
         method: "POST",
@@ -337,8 +347,23 @@ export const LinkfireCard: React.FC<LinkfireCardProps> = ({
         </div>
 
         {playlistToast && (
-          <div className="mt-2.5 rounded-xl border border-emerald-500/30 bg-emerald-950/60 px-3 py-2 text-xs text-center text-emerald-300">
-            {playlistToast}
+          <div
+            className={`mt-2.5 rounded-xl border px-3 py-2.5 text-xs text-center ${
+              requiresLoginNotice && !isAuthenticated
+                ? "border-amber-400/40 bg-amber-950/60 text-amber-200"
+                : "border-emerald-500/30 bg-emerald-950/60 text-emerald-300"
+            }`}
+          >
+            <div>{playlistToast}</div>
+            {requiresLoginNotice && !isAuthenticated && onRequireAuth && (
+              <button
+                type="button"
+                onClick={() => onRequireAuth(playlistToast)}
+                className="mt-2 inline-flex items-center justify-center rounded-lg bg-emerald-400 hover:bg-emerald-300 px-3 py-1 text-[11px] font-bold text-slate-950 transition"
+              >
+                前往登入 / 註冊帳號 →
+              </button>
+            )}
           </div>
         )}
       </div>

@@ -1,4 +1,5 @@
 import json
+import logging
 import secrets
 import urllib.parse
 import uuid
@@ -23,6 +24,7 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_PROFILE_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 YOUTUBE_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
+logger = logging.getLogger("uvicorn.error")
 
 
 class OAuthService:
@@ -361,7 +363,10 @@ class OAuthService:
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 )
             if resp.status_code != 200:
-                raise HTTPException(status_code=400, detail=f"OAuth token exchange failed: {resp.text}")
+                logger.warning(
+                    f"[OAuthService] Token exchange failed for {platform} (status={resp.status_code}): {resp.text[:300]}"
+                )
+                raise HTTPException(status_code=400, detail="串流平台驗證失敗，請稍後重試。")
             return resp.json()
 
     @staticmethod

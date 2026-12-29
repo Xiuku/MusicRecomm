@@ -19,14 +19,12 @@ const resolveApiV1BaseUrl = (): string => {
 
 const API_BASE_URL = resolveApiV1BaseUrl();
 
-const DEMO_EMAIL = "demo@crowdsonic.ai";
 const ACCOUNTS_STORAGE_KEY = "crowdsonic_known_accounts_v1";
 
 interface StoredAccountSession {
   id: string;
   email: string;
   username: string;
-  isDemo: boolean;
   sessionExpired?: boolean;
 }
 
@@ -162,7 +160,7 @@ const translateBadge = (badge?: string) => {
   if (badge === "Canonical Studio Master") return "官方正版母帶";
   if (badge === "Crowd Verified Variant") return "社群精選版本";
   if (badge === "Derivative / Cover Stream") return "二創 / 翻唱音源";
-  if (badge === "Low-Trust / Unverified Stream") return "非官方變體音源";
+  if (badge === "Low-Trust / Unverified Stream") return "非官方音源";
   return badge;
 };
 
@@ -186,12 +184,16 @@ export default function CrowdSonicSingleScreenApp() {
   const [knownAccounts, setKnownAccounts] = useState<StoredAccountSession[]>([]);
   const [isAccountSwitcherOpen, setIsAccountSwitcherOpen] = useState(false);
   const [showAddAccountAuth, setShowAddAccountAuth] = useState(false);
+  const [isConfirmingDeleteAccount, setIsConfirmingDeleteAccount] = useState(false);
+  const [deleteAccountLoading, setDeleteAccountLoading] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
 
   const [authTab, setAuthTab] = useState<"login" | "register">("login");
   const [authEmail, setAuthEmail] = useState("");
   const [authUsername, setAuthUsername] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authPromptNotice, setAuthPromptNotice] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
 
   const EMPTY_PLATFORM_STATUS = {
@@ -348,12 +350,19 @@ export default function CrowdSonicSingleScreenApp() {
     );
   }, [commitHistorySnapshot]);
 
-  // 判斷目前是否為「已登入且憑證有效之正式會員帳號」（不包括體驗帳號與憑證已過期帳號）
-  const isRealLoggedInMember = Boolean(
-    currentUser && isAuthenticated && currentUser.email !== DEMO_EMAIL
-  );
-  // 會員登入與註冊新帳號區塊顯示條件：未登入有效正式會員（如訪客/體驗帳號/憑證已過期）時顯示；登入正式會員後隱藏，直到點選「切換帳號 -> 新增帳號」才顯示
+  // 判斷目前是否為「已登入且憑證有效之會員帳號」（未登入時即為訪客模式）
+  const isRealLoggedInMember = Boolean(currentUser && isAuthenticated);
+  // 會員登入與註冊新帳號區塊顯示條件：訪客模式或憑證過期時直接顯示；已登入會員後隱藏，直到點選「切換帳號 -> 新增帳號」才顯示
   const shouldShowAuthForms = !isRealLoggedInMember || showAddAccountAuth;
+
+  const openGuestAuthPrompt = useCallback((noticeMessage?: string) => {
+    setAuthPromptNotice(
+      noticeMessage || "請登入或註冊帳號。"
+    );
+    setAuthError(null);
+    setShowAddAccountAuth(true);
+    setIsAuthModalOpen(true);
+  }, []);
 
   // 儲存或更新已授權帳號清單（僅保存帳號顯示名稱與信箱，嚴禁將任何 JWT / Token 寫入 localStorage）
   const upsertKnownAccount = useCallback((account: StoredAccountSession) => {
@@ -361,13 +370,11 @@ export default function CrowdSonicSingleScreenApp() {
       id: account.id,
       email: account.email,
       username: account.username,
-      isDemo: Boolean(account.isDemo),
       sessionExpired: Boolean(account.sessionExpired),
     };
     setKnownAccounts((prev) => {
       const filtered = prev.filter((a) => a.email !== cleanAccount.email);
-      // 讓開發體驗帳號固定排在清單中，方便隨時切換
-      const next = cleanAccount.isDemo ? [...filtered, cleanAccount] : [cleanAccount, ...filtered];
+      const next = [cleanAccount, ...filtered];
       try {
         localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
       } catch {
@@ -380,11 +387,12 @@ export default function CrowdSonicSingleScreenApp() {
   const promptReloginForExpiredAccount = useCallback(
     (email?: string, username?: string) => {
       setIsAuthenticated(false);
+      setCurrentUser(null);
       setPlatformStatus({
         spotify: { connected: false, display_name: null, expired_message: null },
         google: { connected: false, display_name: null, expired_message: null },
       });
-      if (email && email !== DEMO_EMAIL) {
+      if (email) {
         setKnownAccounts((prev) => {
           const next = prev.map((a) =>
             a.email === email ? { ...a, sessionExpired: true } : a
@@ -402,13 +410,104 @@ export default function CrowdSonicSingleScreenApp() {
       setShowAddAccountAuth(true);
       setIsAuthModalOpen(true);
       setAuthError(
-        `帳號${username ? `「${username}」` : ""}的登入已過期，請重新輸入密碼登入後即可連結串流平台。`
+        `帳號${username ? `「${username}」` : ""}的登入已過期，請重新輸入密碼登入。`
       );
     },
     []
   );
 
-  // 讀取本機帳號顯示清單（自動清除舊版可能殘留的 accessToken 欄位），並透過 HttpOnly Cookie 驗證或初始化登入工作階段
+  const handleLogoutToGuestMode = useCallback(async () => {
+    try {
+      await fetch(`${API_BASE_URL}/auth/logout`, {
+        method: "POST",
+        credentials: "include",
+      });
+    } catch {
+      // ignore network error while clearing client state
+    }
+    setIsAuthenticated(false);
+    setCurrentUser(null);
+    setPlatformStatus({
+      spotify: { connected: false, display_name: null, expired_message: null },
+      google: { connected: false, display_name: null, expired_message: null },
+    });
+    setViewHistory([]);
+    setLikedTracks([]);
+    setUserVotes({});
+    setRecommendedGenres([]);
+    setIsPersonalizedHome(false);
+    setIsAccountSwitcherOpen(false);
+    setIsConfirmingDeleteAccount(false);
+    setDeleteAccountError(null);
+    setShowAddAccountAuth(false);
+    setAuthPromptNotice(null);
+    setAuthError(null);
+  }, []);
+
+  const handleDeleteCurrentAccount = useCallback(async () => {
+    if (!isAuthenticated || !currentUser || deleteAccountLoading) return;
+    setDeleteAccountLoading(true);
+    setDeleteAccountError(null);
+    const targetEmail = currentUser.email;
+    const targetId = currentUser.id;
+
+    try {
+      const resp = await fetch(`${API_BASE_URL}/auth/account`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          setIsConfirmingDeleteAccount(false);
+          promptReloginForExpiredAccount(currentUser.email, currentUser.username);
+          return;
+        }
+        throw new Error(data.detail || "刪除帳號失敗，請稍後再試");
+      }
+
+      setKnownAccounts((prev) => {
+        const next = prev.filter(
+          (acc) => acc.email !== targetEmail && (!targetId || acc.id !== targetId)
+        );
+        try {
+          localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+
+      setIsAuthenticated(false);
+      setCurrentUser(null);
+      setPlatformStatus({
+        spotify: { connected: false, display_name: null, expired_message: null },
+        google: { connected: false, display_name: null, expired_message: null },
+      });
+      setViewHistory([]);
+      setLikedTracks([]);
+      setUserVotes({});
+      setRecommendedGenres([]);
+      setIsPersonalizedHome(false);
+      setIsAccountSwitcherOpen(false);
+      setIsConfirmingDeleteAccount(false);
+      setDeleteAccountError(null);
+      setShowAddAccountAuth(false);
+      setAuthError(null);
+      setAuthPromptNotice("帳號與相關紀錄已永久刪除，目前已切換回訪客模式。");
+    } catch (err: any) {
+      setDeleteAccountError(err.message || "刪除帳號失敗，請稍後再試");
+    } finally {
+      setDeleteAccountLoading(false);
+    }
+  }, [
+    isAuthenticated,
+    currentUser,
+    deleteAccountLoading,
+    promptReloginForExpiredAccount,
+  ]);
+
+  // 讀取本機曾登入過的正式帳號顯示清單（自動清除舊版殘留欄位），若無有效 HttpOnly Cookie 則預設進入「訪客模式」
   useEffect(() => {
     let savedList: StoredAccountSession[] = [];
     try {
@@ -417,51 +516,39 @@ export default function CrowdSonicSingleScreenApp() {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           savedList = parsed
-            .filter((item) => item && typeof item.email === "string")
+            .filter(
+              (item) =>
+                item &&
+                typeof item.email === "string"
+            )
             .map((item) => ({
               id: String(item.id || ""),
               email: String(item.email),
               username: String(item.username || "音樂探索者"),
-              isDemo: Boolean(item.isDemo || item.email === DEMO_EMAIL),
               sessionExpired: Boolean(item.sessionExpired),
             }));
-          // 立即覆寫回 localStorage，確保舊版任何明文 accessToken 徹底自瀏覽器清除
           localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(savedList));
         }
       }
     } catch {
       savedList = [];
     }
-    if (savedList.length > 0) {
-      setKnownAccounts(savedList);
-    }
+    setKnownAccounts(savedList);
 
-    const bootstrapDemoAndInitialSession = async () => {
+    const restoreMemberSessionOrEnterGuestMode = async () => {
       try {
-        // 1. 優先以 HttpOnly Cookie 檢查目前是否已有有效的登入工作階段（避免覆寫正式會員的 Cookie）
         const meResp = await fetch(`${API_BASE_URL}/auth/me`, {
           credentials: "include",
         });
         if (meResp.ok) {
           const meData = await meResp.json();
           if (meData.user) {
-            const isDemoUser = meData.user.email === DEMO_EMAIL;
             upsertKnownAccount({
               id: meData.user.id,
               email: meData.user.email,
               username: meData.user.username,
-              isDemo: isDemoUser,
               sessionExpired: false,
             });
-            if (!isDemoUser && !savedList.some((a) => a.isDemo)) {
-              upsertKnownAccount({
-                id: "demo-curator",
-                email: DEMO_EMAIL,
-                username: "Alex Rivera (Demo Curator)",
-                isDemo: true,
-                sessionExpired: false,
-              });
-            }
             setCurrentUser(meData.user);
             setIsAuthenticated(true);
             setPlatformStatus({
@@ -479,34 +566,15 @@ export default function CrowdSonicSingleScreenApp() {
             return;
           }
         }
-
-        // 2. 若尚無有效 HttpOnly Cookie，初始化開發體驗帳號 HttpOnly Cookie 工作階段
-        const resp = await fetch(`${API_BASE_URL}/auth/demo-session`, {
-          method: "POST",
-          credentials: "include",
-        });
-        if (!resp.ok) return;
-        const data = await resp.json();
-        const demoSession: StoredAccountSession = {
-          id: data.user.id,
-          email: data.user.email,
-          username: data.user.username,
-          isDemo: true,
-          sessionExpired: false,
-        };
-        upsertKnownAccount(demoSession);
-        setIsAuthenticated(true);
-        setCurrentUser({
-          id: demoSession.id,
-          email: demoSession.email,
-          username: demoSession.username,
-        });
+        // 無有效登入 Cookie 時維持預設「訪客模式」（不自動建立任何帳號）
+        setIsAuthenticated(false);
+        setCurrentUser(null);
       } catch (err) {
         console.error("後端連線準備中:", err);
       }
     };
 
-    bootstrapDemoAndInitialSession();
+    restoreMemberSessionOrEnterGuestMode();
 
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
@@ -568,34 +636,11 @@ export default function CrowdSonicSingleScreenApp() {
     setLikedTracks([]);
     setUserVotes({});
     setIsAccountSwitcherOpen(false);
+    setIsConfirmingDeleteAccount(false);
+    setDeleteAccountError(null);
     setAuthError(null);
+    setAuthPromptNotice(null);
 
-    if (acc.isDemo) {
-      setShowAddAccountAuth(false);
-      try {
-        const resp = await fetch(`${API_BASE_URL}/auth/demo-session`, {
-          method: "POST",
-          credentials: "include",
-        });
-        if (resp.ok) {
-          const data = await resp.json();
-          upsertKnownAccount({
-            id: data.user.id,
-            email: data.user.email,
-            username: data.user.username,
-            isDemo: true,
-            sessionExpired: false,
-          });
-          setIsAuthenticated(true);
-          setCurrentUser(data.user);
-        }
-      } catch (err) {
-        console.error("切換體驗帳號失敗:", err);
-      }
-      return;
-    }
-
-    setCurrentUser({ id: acc.id, email: acc.email, username: acc.username });
     if (acc.sessionExpired) {
       promptReloginForExpiredAccount(acc.email, acc.username);
       return;
@@ -618,7 +663,6 @@ export default function CrowdSonicSingleScreenApp() {
         id: data.user.id,
         email: data.user.email,
         username: data.user.username,
-        isDemo: false,
         sessionExpired: false,
       });
       setIsAuthenticated(true);
@@ -646,7 +690,6 @@ export default function CrowdSonicSingleScreenApp() {
           id: data.user.id,
           email: data.user.email,
           username: data.user.username,
-          isDemo: data.user.email === DEMO_EMAIL,
           sessionExpired: false,
         });
       }
@@ -690,6 +733,8 @@ export default function CrowdSonicSingleScreenApp() {
       trackId: string,
       meta?: DisambiguatedTrack | ProgressiveRecommendationItem | LibraryTrackItem
     ) => {
+      if (!isAuthenticated) return;
+
       if (meta) {
         const optimisticItem: LibraryTrackItem = {
           track_id: trackId,
@@ -708,7 +753,6 @@ export default function CrowdSonicSingleScreenApp() {
         ]);
       }
 
-      if (!isAuthenticated) return;
       try {
         await fetch(`${API_BASE_URL}/auth/library/view`, {
           method: "POST",
@@ -1349,6 +1393,10 @@ export default function CrowdSonicSingleScreenApp() {
   // 單邊互斥 + 可取消（再次點擊已選按鈕即恢復「不推薦也不討厭」中立狀態）
   // 且點擊後僅在本地與背景音樂櫃更新狀態，絕不重新重排或重刷當前瀏覽畫面！
   const handleCrowdVote = async (trackId: string, voteType: "upvote" | "downvote") => {
+    if (!isAuthenticated) {
+      openGuestAuthPrompt("請先登入或註冊帳號，即可收藏喜歡的音樂並參與音源評價。");
+      return;
+    }
     if (votingTrackId === trackId) return;
 
     const previousVote = userVotes[trackId] || null;
@@ -1426,7 +1474,6 @@ export default function CrowdSonicSingleScreenApp() {
         id: data.user.id,
         email: data.user.email,
         username: data.user.username,
-        isDemo: data.user.email === DEMO_EMAIL,
         sessionExpired: false,
       };
       upsertKnownAccount(loggedInAccount);
@@ -1436,8 +1483,10 @@ export default function CrowdSonicSingleScreenApp() {
       setAuthEmail("");
       setAuthUsername("");
       setAuthPassword("");
-      // 登入正式帳號成功後，自動收合切換清單並隱藏「會員登入與註冊新帳號」區塊
+      setAuthPromptNotice(null);
       setIsAccountSwitcherOpen(false);
+      setIsConfirmingDeleteAccount(false);
+      setDeleteAccountError(null);
       setShowAddAccountAuth(false);
     } catch (err: any) {
       setAuthError(err.message || "登入失敗");
@@ -1469,12 +1518,16 @@ export default function CrowdSonicSingleScreenApp() {
       <MusicLibrarySidebar
         isOpen={isSidebarOpen}
         onClose={() => setIsSidebarOpen(false)}
+        isAuthenticated={isAuthenticated}
         username={currentUser?.username || null}
         activeTrackId={currentView === "linkfire" ? selectedTrackId : undefined}
         viewHistory={viewHistory}
         likedTracks={likedTracks}
         onSelectTrack={(item) => handleSelectTrackToLinkfire(item.track_id, item)}
         onClearHistory={handleClearViewHistory}
+        onRequestAuth={() =>
+          openGuestAuthPrompt("請先登入或註冊帳號，即可啟用個人音樂櫃與歌單收藏功能。")
+        }
       />
 
       {/* 頂部懸浮導覽列 */}
@@ -1502,17 +1555,24 @@ export default function CrowdSonicSingleScreenApp() {
 
         <button
           type="button"
-          onClick={() => setIsAuthModalOpen(true)}
+          onClick={() => {
+            setAuthPromptNotice(null);
+            setIsAuthModalOpen(true);
+          }}
           className="flex items-center gap-2 rounded-full border border-white/15 bg-white/5 hover:bg-white/15 px-3.5 py-1.5 text-xs font-medium text-slate-100 transition"
         >
           <span
-            className={`h-2 w-2 rounded-full ${platformStatus.spotify.connected || platformStatus.google.connected
-              ? "bg-emerald-400"
-              : "bg-amber-400"
+            className={`h-2 w-2 rounded-full ${!isAuthenticated
+                ? "bg-slate-400"
+                : platformStatus.spotify.connected || platformStatus.google.connected
+                  ? "bg-emerald-400"
+                  : "bg-amber-400"
               }`}
           />
-          <span>{currentUser ? currentUser.username : "帳號登入"}</span>
-          <span className="text-[11px] text-emerald-300">· 平台綁定</span>
+          <span>{isAuthenticated && currentUser ? currentUser.username : "訪客模式"}</span>
+          <span className="text-[11px] text-emerald-300">
+            {isAuthenticated && currentUser ? "· 平台綁定" : "· 登入 / 註冊"}
+          </span>
         </button>
       </header>
 
@@ -1960,7 +2020,7 @@ export default function CrowdSonicSingleScreenApp() {
                 <p className="text-xs text-slate-400 mt-2 leading-relaxed">
                   {isQuerySubmitting
                     ? "請稍候..."
-                    : "請確認關鍵字拼寫，或按下 Enter 重新查詢。"}
+                    : "請確認拼寫，或按下 Enter 重新查詢。"}
                 </p>
               </div>
             ) : (
@@ -2079,35 +2139,37 @@ export default function CrowdSonicSingleScreenApp() {
                           #{item.subgenre || item.genre}
                         </button>
 
-                        <div
-                          className="shrink-0 flex items-center gap-1"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            disabled={votingTrackId === item.track_id}
-                            onClick={() => handleCrowdVote(item.track_id, "upvote")}
-                            title={isUpvoted ? "再次點擊可取消推薦" : "推薦此音源"}
-                            className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isUpvoted
-                              ? "bg-emerald-400 text-slate-950 border-emerald-300 hover:bg-emerald-300"
-                              : "bg-white/5 hover:bg-emerald-500/20 text-slate-300 border-white/10"
-                              }`}
+                        {isAuthenticated && (
+                          <div
+                            className="shrink-0 flex items-center gap-1"
+                            onClick={(e) => e.stopPropagation()}
                           >
-                            ▲
-                          </button>
-                          <button
-                            type="button"
-                            disabled={votingTrackId === item.track_id}
-                            onClick={() => handleCrowdVote(item.track_id, "downvote")}
-                            title={isDownvoted ? "再次點擊可取消不喜歡" : "回報非官方或錯誤音源"}
-                            className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isDownvoted
-                              ? "bg-rose-500 text-white border-rose-400 hover:bg-rose-400"
-                              : "bg-white/5 hover:bg-rose-500/20 text-slate-400 border-white/10"
-                              }`}
-                          >
-                            ▼
-                          </button>
-                        </div>
+                            <button
+                              type="button"
+                              disabled={votingTrackId === item.track_id}
+                              onClick={() => handleCrowdVote(item.track_id, "upvote")}
+                              title={isUpvoted ? "再次點擊可取消推薦" : "推薦此音源"}
+                              className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isUpvoted
+                                ? "bg-emerald-400 text-slate-950 border-emerald-300 hover:bg-emerald-300"
+                                : "bg-white/5 hover:bg-emerald-500/20 text-slate-300 border-white/10"
+                                }`}
+                            >
+                              ▲
+                            </button>
+                            <button
+                              type="button"
+                              disabled={votingTrackId === item.track_id}
+                              onClick={() => handleCrowdVote(item.track_id, "downvote")}
+                              title={isDownvoted ? "再次點擊可取消不喜歡" : "回報非官方或錯誤音源"}
+                              className={`rounded-lg px-2 py-1 text-[11px] font-semibold border transition ${isDownvoted
+                                ? "bg-rose-500 text-white border-rose-400 hover:bg-rose-400"
+                                : "bg-white/5 hover:bg-rose-500/20 text-slate-400 border-white/10"
+                                }`}
+                            >
+                              ▼
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -2137,11 +2199,15 @@ export default function CrowdSonicSingleScreenApp() {
                   google: platformStatus.google.connected,
                 }}
                 currentVote={userVotes[linkfireCard.track_id] || null}
-                onCrowdVote={handleCrowdVote}
+                onCrowdVote={isAuthenticated ? handleCrowdVote : undefined}
                 onVoteSubmitted={() => {
                   fetchUserLibrary();
                 }}
+                onRequireAuth={(msg) => {
+                  openGuestAuthPrompt(msg);
+                }}
                 onRequestConnectPlatform={() => {
+                  setAuthPromptNotice(null);
                   setIsAuthModalOpen(true);
                   refreshProfileConnections();
                 }}
@@ -2265,20 +2331,23 @@ export default function CrowdSonicSingleScreenApp() {
       )}
 
       {/* =====================================================================
-          登入與串流平台綁定介面 (Modal)
-          - 將「切換體驗帳號」改為「切換帳號」
-          - 清單僅顯示本機已登入帳號及目前開發階段體驗帳號，最下排列出「+ 新增帳號」
-          - 正式會員登入後自動隱藏下方「會員登入 / 註冊新帳號」區塊（體驗帳號不隱藏）；
-            點選「切換帳號 -> + 新增帳號」時重新顯示原登入/註冊區塊（不另做新 UI，僅進行隱藏與顯示）
+          會員登入 / 註冊與串流平台綁定介面 (Modal)
+          - 未登入時預設為「訪客模式」（僅提供查詢、選擇歌曲、於串流平台開啟歌曲等基本功能）
+          - 點擊加入播放清單等會員功能時，明確提示需先登入或註冊帳號
+          - 登入會員後支援切換本機已登入帳號、綁定串流平台，或登出返回訪客模式
       ===================================================================== */}
       {isAuthModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4">
           <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl border border-white/15 bg-slate-950 p-6 shadow-2xl">
             <div className="flex items-center justify-between mb-4">
               <div>
-                <h2 className="text-lg font-bold text-white">帳號登入與串流平台連結</h2>
+                <h2 className="text-lg font-bold text-white">
+                  {isAuthenticated ? "帳號管理與串流平台連結" : "登入或註冊會員帳號"}
+                </h2>
                 <p className="text-xs text-slate-400">
-                  連結 Spotify 或 YouTube Music 後即可一鍵將歌曲收藏至個人歌單
+                  {isAuthenticated
+                    ? "連結 Spotify 或 YouTube Music 後即可一鍵將歌曲收藏至個人歌單"
+                    : "登入或註冊後即可綁定串流平台，並將喜愛歌曲一鍵加入播放清單"}
                 </p>
               </div>
               <button
@@ -2286,6 +2355,9 @@ export default function CrowdSonicSingleScreenApp() {
                 onClick={() => {
                   setIsAuthModalOpen(false);
                   setIsAccountSwitcherOpen(false);
+                  setIsConfirmingDeleteAccount(false);
+                  setDeleteAccountError(null);
+                  setAuthPromptNotice(null);
                 }}
                 className="h-8 w-8 rounded-full bg-white/10 hover:bg-white/20 text-slate-300 flex items-center justify-center text-sm"
               >
@@ -2293,60 +2365,64 @@ export default function CrowdSonicSingleScreenApp() {
               </button>
             </div>
 
-            {/* 目前登入身分 + 「切換帳號」按鈕 */}
+            {authPromptNotice && !isAuthenticated && (
+              <div className="mb-4 rounded-2xl border border-amber-400/40 bg-amber-950/50 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+                {authPromptNotice}
+              </div>
+            )}
+
+            {/* 目前使用身分 + 切換帳號 / 登出返回訪客模式 */}
             <div className="rounded-2xl border border-emerald-500/25 bg-emerald-950/20 p-3.5 mb-4">
-              <div className="flex items-center justify-between">
-                <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
                   <div className="text-[11px] text-emerald-300 font-medium">目前使用身分</div>
-                  <div className="text-sm font-bold text-white">
-                    {currentUser ? currentUser.username : "訪客模式"}
+                  <div className="text-sm font-bold text-white truncate">
+                    {isAuthenticated && currentUser ? currentUser.username : "訪客模式"}
                   </div>
-                  {currentUser && (
-                    <div className="text-[11px] text-slate-400">{currentUser.email}</div>
-                  )}
+                  <div className="text-[11px] text-slate-400 truncate">
+                    {isAuthenticated && currentUser
+                      ? currentUser.email
+                      : "僅使用基本功能：查詢、選擇歌曲、於串流平台開啟歌曲"}
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setIsAccountSwitcherOpen((prev) => !prev)}
-                  className="rounded-xl bg-white/10 hover:bg-white/15 px-3 py-1.5 text-xs font-medium text-slate-200 transition"
-                >
-                  切換帳號 {isAccountSwitcherOpen ? "▲" : "▼"}
-                </button>
+                {(isAuthenticated || knownAccounts.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsConfirmingDeleteAccount(false);
+                      setDeleteAccountError(null);
+                      setIsAccountSwitcherOpen((prev) => !prev);
+                    }}
+                    className="shrink-0 rounded-xl bg-white/10 hover:bg-white/15 px-3 py-1.5 text-xs font-medium text-slate-200 transition"
+                  >
+                    切換帳號 {isAccountSwitcherOpen ? "▲" : "▼"}
+                  </button>
+                )}
               </div>
 
-              {/* 點選「切換帳號」後展開的帳號清單（僅列出已登入帳號 + 開發體驗帳號，最下排為「新增帳號」） */}
               {isAccountSwitcherOpen && (
                 <div className="mt-3 pt-3 border-t border-white/10 space-y-1.5">
                   {knownAccounts.map((acc) => {
-                    const isCurrent = currentUser?.email === acc.email;
+                    const isCurrent = isAuthenticated && currentUser?.email === acc.email;
                     return (
                       <button
                         key={acc.email}
                         type="button"
                         onClick={() => handleSwitchToAccount(acc)}
                         className={`w-full flex items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${isCurrent
-                          ? "bg-emerald-500/20 border border-emerald-400/40 text-white"
-                          : "bg-white/5 hover:bg-white/10 border border-transparent text-slate-300"
+                            ? "bg-emerald-500/20 border border-emerald-400/40 text-white"
+                            : "bg-white/5 hover:bg-white/10 border border-transparent text-slate-300"
                           }`}
                       >
                         <div className="min-w-0 pr-2">
-                          <div className="font-semibold truncate">
-                            {acc.username}{" "}
-                            {acc.isDemo && (
-                              <span className="text-[10px] text-amber-300 font-normal">
-                                （開發體驗帳號）
-                              </span>
-                            )}
-                          </div>
+                          <div className="font-semibold truncate">{acc.username}</div>
                           <div className="text-[11px] text-slate-400 truncate">{acc.email}</div>
                         </div>
                         <span
-                          className={`shrink-0 text-[11px] font-semibold ${!acc.isDemo && acc.sessionExpired
-                            ? "text-amber-300"
-                            : "text-emerald-300"
+                          className={`shrink-0 text-[11px] font-semibold ${acc.sessionExpired ? "text-amber-300" : "text-emerald-300"
                             }`}
                         >
-                          {!acc.isDemo && acc.sessionExpired
+                          {acc.sessionExpired
                             ? "需重新登入"
                             : isCurrent
                               ? "使用中"
@@ -2356,56 +2432,116 @@ export default function CrowdSonicSingleScreenApp() {
                     );
                   })}
 
-                  {/* 最下排列出「新增帳號」：點擊後顯示下方原本的會員登入與註冊新帳號功能 */}
                   <button
                     type="button"
                     onClick={() => {
                       setShowAddAccountAuth(true);
                       setIsAccountSwitcherOpen(false);
+                      setIsConfirmingDeleteAccount(false);
+                      setDeleteAccountError(null);
                       setAuthError(null);
                     }}
                     className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-dashed border-white/20 bg-white/5 hover:bg-white/10 px-3 py-2 text-xs font-semibold text-emerald-300 transition"
                   >
                     <span>+ 新增帳號</span>
                   </button>
+
+                  {isAuthenticated && currentUser && (
+                    !isConfirmingDeleteAccount ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeleteAccountError(null);
+                          setIsConfirmingDeleteAccount(true);
+                        }}
+                        className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-3 py-2 text-xs font-semibold text-rose-300 transition"
+                      >
+                        <span>刪除帳號</span>
+                      </button>
+                    ) : (
+                      <div className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-3 space-y-2">
+                        <div className="text-[11px] text-rose-200 leading-relaxed">
+                          確定要永久刪除帳號「{currentUser.username}」（{currentUser.email}）與所有收藏及平台綁定紀錄嗎？此操作無法復原。
+                        </div>
+                        {deleteAccountError && (
+                          <div className="rounded-lg border border-rose-400/40 bg-rose-950/70 px-2.5 py-1.5 text-[11px] text-rose-200">
+                            {deleteAccountError}
+                          </div>
+                        )}
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={deleteAccountLoading}
+                            onClick={handleDeleteCurrentAccount}
+                            className="flex-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 px-3 py-1.5 text-xs font-bold text-white transition"
+                          >
+                            {deleteAccountLoading ? "刪除中..." : "確認刪除"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deleteAccountLoading}
+                            onClick={() => {
+                              setIsConfirmingDeleteAccount(false);
+                              setDeleteAccountError(null);
+                            }}
+                            className="flex-1 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-slate-200 transition"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  )}
+
+                  {isAuthenticated && (
+                    <button
+                      type="button"
+                      onClick={handleLogoutToGuestMode}
+                      className="w-full flex items-center justify-center rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/10 px-3 py-2 text-xs font-medium text-slate-300 transition"
+                    >
+                      登出並返回訪客模式
+                    </button>
+                  )}
                 </div>
               )}
             </div>
 
-            {/* 串流平台 OAuth 綁定按鈕 */}
-            <div className="space-y-2.5 mb-4">
-              <div className="text-xs font-semibold text-slate-300">
-                串流平台授權綁定（免填寫 API 金鑰）
+            {/* 已登入會員時顯示串流平台 OAuth 綁定按鈕 */}
+            {isAuthenticated && (
+              <div className="space-y-2.5 mb-4">
+                <div className="text-xs font-semibold text-slate-300">
+                  串流平台授權綁定（免填寫 API 金鑰）
+                </div>
+                <PlatformConnectButton
+                  platform="spotify"
+                  apiBaseUrl={API_BASE_URL}
+                  isAuthenticated={isAuthenticated}
+                  connected={platformStatus.spotify.connected}
+                  displayName={platformStatus.spotify.display_name}
+                  expiredMessage={platformStatus.spotify.expired_message}
+                  onConnectionChange={refreshProfileConnections}
+                  onAuthExpired={() =>
+                    promptReloginForExpiredAccount(currentUser?.email, currentUser?.username)
+                  }
+                />
+                <PlatformConnectButton
+                  platform="google"
+                  apiBaseUrl={API_BASE_URL}
+                  isAuthenticated={isAuthenticated}
+                  connected={platformStatus.google.connected}
+                  displayName={platformStatus.google.display_name}
+                  expiredMessage={platformStatus.google.expired_message}
+                  onConnectionChange={refreshProfileConnections}
+                  onAuthExpired={() =>
+                    promptReloginForExpiredAccount(currentUser?.email, currentUser?.username)
+                  }
+                />
               </div>
-              <PlatformConnectButton
-                platform="spotify"
-                apiBaseUrl={API_BASE_URL}
-                isAuthenticated={isAuthenticated}
-                connected={platformStatus.spotify.connected}
-                displayName={platformStatus.spotify.display_name}
-                expiredMessage={platformStatus.spotify.expired_message}
-                onConnectionChange={refreshProfileConnections}
-                onAuthExpired={() =>
-                  promptReloginForExpiredAccount(currentUser?.email, currentUser?.username)
-                }
-              />
-              <PlatformConnectButton
-                platform="google"
-                apiBaseUrl={API_BASE_URL}
-                isAuthenticated={isAuthenticated}
-                connected={platformStatus.google.connected}
-                displayName={platformStatus.google.display_name}
-                expiredMessage={platformStatus.google.expired_message}
-                onConnectionChange={refreshProfileConnections}
-                onAuthExpired={() =>
-                  promptReloginForExpiredAccount(currentUser?.email, currentUser?.username)
-                }
-              />
-            </div>
+            )}
 
-            {/* 會員登入 / 註冊新帳號功能（正式會員登入後自動隱藏，除非點選「切換帳號 -> + 新增帳號」；體驗帳號則維持顯示） */}
+            {/* 會員登入 / 註冊新帳號功能（訪客模式下直接顯示；會員登入後自動隱藏，點選「+ 新增帳號」時展開） */}
             {shouldShowAuthForms && (
-              <div className="border-t border-white/10 pt-4">
+              <div className={isAuthenticated ? "border-t border-white/10 pt-4" : ""}>
                 <div className="flex gap-2 mb-3">
                   <button
                     type="button"
@@ -2414,8 +2550,8 @@ export default function CrowdSonicSingleScreenApp() {
                       setAuthError(null);
                     }}
                     className={`flex-1 rounded-xl py-2 text-xs font-semibold transition ${authTab === "login"
-                      ? "bg-white/15 text-white"
-                      : "bg-white/5 text-slate-400 hover:text-white"
+                        ? "bg-white/15 text-white"
+                        : "bg-white/5 text-slate-400 hover:text-white"
                       }`}
                   >
                     會員登入
@@ -2427,8 +2563,8 @@ export default function CrowdSonicSingleScreenApp() {
                       setAuthError(null);
                     }}
                     className={`flex-1 rounded-xl py-2 text-xs font-semibold transition ${authTab === "register"
-                      ? "bg-white/15 text-white"
-                      : "bg-white/5 text-slate-400 hover:text-white"
+                        ? "bg-white/15 text-white"
+                        : "bg-white/5 text-slate-400 hover:text-white"
                       }`}
                   >
                     註冊新帳號
@@ -2481,6 +2617,12 @@ export default function CrowdSonicSingleScreenApp() {
                         : "建立新帳號"}
                   </button>
                 </form>
+
+                {!isAuthenticated && (
+                  <p className="mt-3 text-[11px] text-center text-slate-400 leading-relaxed">
+                    登入或註冊成功後，即可立即連結 Spotify / YouTube Music 並一鍵收藏歌曲至播放清單。
+                  </p>
+                )}
               </div>
             )}
           </div>

@@ -84,7 +84,7 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
   const handleConnect = async () => {
     setErrorMsg(null);
     if (!isAuthenticated) {
-      setErrorMsg("此帳號登入時效已過期或尚未登入，請先於下方輸入密碼登入後再連結授權。");
+      setErrorMsg("此帳號登入時效已過期或尚未登入，請先於下方輸入密碼登入");
       onAuthExpired?.();
       return;
     }
@@ -118,7 +118,7 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
       if (resp.status === 401 || resp.status === 403) {
         popup?.close();
         setLoading(false);
-        setErrorMsg("此帳號的登入憑證已過期，請於下方重新輸入密碼登入後即可連結平台。");
+        setErrorMsg("此帳號的登入憑證已過期，請於下方重新輸入密碼登入");
         onAuthExpired?.();
         return;
       }
@@ -140,7 +140,7 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
 
       if (!resp.ok || !isSafeAuthUrl) {
         popup?.close();
-        throw new Error(data.detail || "無法初始化授權流程");
+        throw new Error(data.detail || "初始化授權失敗，請稍後再確認");
       }
 
       if (popup && !popup.closed) {
@@ -159,7 +159,7 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
     } catch (err: any) {
       popup?.close();
       console.error(`OAuth 綁定錯誤 (${platform}):`, err);
-      setErrorMsg(err.message || "無法連線至授權伺服器，請確認後端服務運行中");
+      setErrorMsg(err.message || "無法連線至伺服器，請稍後再確認");
       setLoading(false);
     }
   };
@@ -201,11 +201,11 @@ export const PlatformConnectButton: React.FC<PlatformConnectButtonProps> = ({
           />
           <div className="min-w-0">
             <div className="text-xs font-semibold text-slate-100">{label}</div>
-            <div className="text-[11px] text-slate-400 truncate">
-              {connected
-                ? `已綁定：${displayName || "已驗證帳號"}`
-                : "免開發者金鑰 · App 內直接授權"}
-            </div>
+            {connected && (
+              <div className="text-[11px] text-slate-400 truncate">
+                {`已綁定：${displayName || "已驗證帳號"}`}
+              </div>
+            )}
           </div>
         </div>
 

@@ -17,23 +17,27 @@ export interface LibraryTrackItem {
 export interface MusicLibrarySidebarProps {
   isOpen: boolean;
   onClose: () => void;
+  isAuthenticated: boolean;
   username?: string | null;
   activeTrackId?: string;
   viewHistory: LibraryTrackItem[];
   likedTracks: LibraryTrackItem[];
   onSelectTrack: (track: LibraryTrackItem) => void;
   onClearHistory?: () => void;
+  onRequestAuth?: () => void;
 }
 
 export const MusicLibrarySidebar: React.FC<MusicLibrarySidebarProps> = ({
   isOpen,
   onClose,
+  isAuthenticated,
   username,
   activeTrackId,
   viewHistory,
   likedTracks,
   onSelectTrack,
   onClearHistory,
+  onRequestAuth,
 }) => {
   const [activeTab, setActiveTab] = useState<"history" | "liked">("history");
 
@@ -58,7 +62,7 @@ export const MusicLibrarySidebar: React.FC<MusicLibrarySidebarProps> = ({
           <div className="min-w-0">
             <h2 className="text-sm font-bold text-white tracking-wide">個人音樂櫃</h2>
             <p className="text-[11px] text-slate-400 truncate mt-0.5">
-              {username ? `${username} · 已同步紀錄` : "訪客模式"}
+              {isAuthenticated && username ? `${username} · 已同步紀錄` : "訪客模式 · 僅提供基本探索功能"}
             </p>
           </div>
           <button
@@ -100,7 +104,26 @@ export const MusicLibrarySidebar: React.FC<MusicLibrarySidebarProps> = ({
 
         {/* 條列式清單（歌名 — 歌手，無任何小圖示） */}
         <div className="flex-1 overflow-y-auto px-3 py-2">
-          {listItems.length === 0 ? (
+          {!isAuthenticated ? (
+            <div className="my-6 mx-2 rounded-2xl border border-white/10 bg-slate-900/70 p-5 text-center space-y-3">
+              <div className="text-xs font-bold text-emerald-300">目前為訪客模式</div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                訪客模式僅提供查詢、選擇歌曲、副歌試聽與於串流平台開啟歌曲等基本功能。登入或註冊帳號後，即可同步歷史閱覽、收藏喜歡的音樂並將歌曲一鍵加入播放清單。
+              </p>
+              {onRequestAuth && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onRequestAuth();
+                  }}
+                  className="w-full rounded-xl bg-emerald-400 hover:bg-emerald-300 py-2 text-xs font-bold text-slate-950 transition"
+                >
+                  登入 / 註冊帳號
+                </button>
+              )}
+            </div>
+          ) : listItems.length === 0 ? (
             <div className="py-12 px-4 text-center text-xs text-slate-500">
               {activeTab === "history"
                 ? "尚無歷史閱覽紀錄，點擊任一曲目進入音樂卡片後將自動記錄。"
@@ -147,7 +170,7 @@ export const MusicLibrarySidebar: React.FC<MusicLibrarySidebarProps> = ({
         {/* 底部資訊與清除歷史按鈕 */}
         <div className="px-4 py-3 border-t border-white/10 flex items-center justify-between text-[11px] text-slate-400">
           <span>點選曲目立即切換至音樂卡片</span>
-          {activeTab === "history" && viewHistory.length > 0 && onClearHistory && (
+          {isAuthenticated && activeTab === "history" && viewHistory.length > 0 && onClearHistory && (
             <button
               type="button"
               onClick={onClearHistory}

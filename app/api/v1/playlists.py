@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -26,6 +27,7 @@ from app.services.disambiguation import (
 from app.services.oauth_service import get_valid_platform_token
 
 router = APIRouter(prefix="/playlists", tags=["One-Click Add to Spotify & YouTube Music Playlists"])
+logger = logging.getLogger("uvicorn.error")
 
 SPOTIFY_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
 YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -71,7 +73,7 @@ def _format_spotify_api_error(status_code: int, body_text: str, action_label: st
         return HTTPException(
             status_code=400,
             detail=(
-                "SPotify API 限制"
+                "Spotify API 限制"
             ),
         )
     if status_code == 403 and (
@@ -90,9 +92,10 @@ def _format_spotify_api_error(status_code: int, body_text: str, action_label: st
             status_code=401,
             detail="Spotify 授權已過期或失效，請重新點擊連結授權。",
         )
+    logger.warning(f"[SpotifyAPI] {action_label} (status={status_code}): {(body_text or '')[:300]}")
     return HTTPException(
         status_code=400,
-        detail=f"{action_label}：{body_text[:240]}",
+        detail=f"{action_label}，請稍後再試。",
     )
 
 
@@ -954,9 +957,12 @@ async def _add_track_to_youtube_live(
                         status_code=400,
                         detail="該 Google 帳號尚未建立 YouTube 頻道，請先登入 YouTube 建立個人頻道後再試。",
                     )
+                logger.warning(
+                    f"[YouTubeAPI] Create playlist failed (status={create_resp.status_code}): {create_resp.text[:300]}"
+                )
                 raise HTTPException(
                     status_code=400,
-                    detail=f"建立 YouTube Music 播放清單失敗：{create_resp.text}",
+                    detail="建立 YouTube Music 播放清單失敗，請稍後再試。",
                 )
             target_playlist_id = create_resp.json()["id"]
 
@@ -976,9 +982,12 @@ async def _add_track_to_youtube_live(
                 detail="請重新登入Youtube Music",
             )
         if add_resp.status_code not in (200, 201):
+            logger.warning(
+                f"[YouTubeAPI] Add track failed (status={add_resp.status_code}): {add_resp.text[:300]}"
+            )
             raise HTTPException(
                 status_code=400,
-                detail=f"加入 YouTube Music 播放清單失敗：{add_resp.text}",
+                detail="加入 YouTube Music 播放清單失敗，請稍後再試。",
             )
 
         return {
@@ -1379,9 +1388,8 @@ async def _add_album_to_spotify_live(
                 json={"uris": chunk},
             )
             if add_resp.status_code not in (200, 201):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"批次加入 Spotify 播放清單失敗：{add_resp.text}",
+                raise _format_spotify_api_error(
+                    add_resp.status_code, add_resp.text, "批次加入 Spotify 播放清單失敗"
                 )
 
         msg = (
@@ -1454,9 +1462,12 @@ async def _add_album_to_youtube_live(
                         status_code=400,
                         detail="此 Google 帳號尚未建立 YouTube 頻道，請先登入 YouTube 建立個人頻道後再試。",
                     )
+                logger.warning(
+                    f"[YouTubeAPI] Create album playlist failed (status={create_resp.status_code}): {create_resp.text[:300]}"
+                )
                 raise HTTPException(
                     status_code=400,
-                    detail=f"建立 YouTube Music 播放清單失敗：{create_resp.text}",
+                    detail="建立 YouTube Music 播放清單失敗，請稍後再試。",
                 )
             target_playlist_id = create_resp.json()["id"]
 
@@ -1497,9 +1508,12 @@ async def _add_album_to_youtube_live(
                     detail="請重新登入YouTube Music",
                 )
             if add_resp.status_code not in (200, 201):
+                logger.warning(
+                    f"[YouTubeAPI] Batch add album failed (status={add_resp.status_code}): {add_resp.text[:300]}"
+                )
                 raise HTTPException(
                     status_code=400,
-                    detail=f"批次加入 YouTube Music 播放清單失敗：{add_resp.text}",
+                    detail="批次加入 YouTube Music 播放清單失敗，請稍後再試。",
                 )
 
         msg = (

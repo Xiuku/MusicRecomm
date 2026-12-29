@@ -214,6 +214,52 @@ def clear_active_auth_cookie(response: Response) -> None:
     )
 
 
+def remove_account_from_vault_cookie(
+    response: Response,
+    request: Optional[Request],
+    user_id: str,
+) -> None:
+    """
+    Clear the active HttpOnly session cookie and remove a deleted `user_id` entry
+    from the Fernet-encrypted `crowdsonic_account_vault` HttpOnly cookie.
+    """
+    clear_active_auth_cookie(response)
+    samesite_mode, secure_flag = get_cookie_samesite_and_secure()
+    vault = read_account_vault_cookie(request)
+    vault.pop(str(user_id), None)
+
+    if not vault:
+        response.delete_cookie(
+            key=ACCOUNT_VAULT_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            secure=secure_flag,
+            samesite=samesite_mode,  # type: ignore[arg-type]
+        )
+        return
+
+    encrypted_vault = encrypt_token(json.dumps(vault))
+    if encrypted_vault:
+        max_age = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+        response.set_cookie(
+            key=ACCOUNT_VAULT_COOKIE_NAME,
+            value=encrypted_vault,
+            max_age=max_age,
+            httponly=True,
+            secure=secure_flag,
+            samesite=samesite_mode,  # type: ignore[arg-type]
+            path="/",
+        )
+    else:
+        response.delete_cookie(
+            key=ACCOUNT_VAULT_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            secure=secure_flag,
+            samesite=samesite_mode,  # type: ignore[arg-type]
+        )
+
+
 def parse_uuid(value: Any) -> uuid.UUID:
     """Safely parse a string or UUID into a uuid.UUID instance."""
     if isinstance(value, uuid.UUID):
